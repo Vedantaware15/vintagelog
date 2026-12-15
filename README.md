@@ -219,6 +219,31 @@ decision_time,value_norm,event_time,reference_period,known_from,age_h,backfill,b
 2026-11-06T13:00:00.000000Z,45.0,2026-11-05T00:00:00Z,2026-11-05,2026-11-06T08:00:00.500000Z,37.0,False,observed,False
 ```
 
+### Read the daily CSV with pandas (optional)
+
+Save the strict-observed CSV to `daily-observed.csv`:
+
+```bash
+vintagelog asof --store examples/quickstart-store --series demo.index \
+  --start 2026-11-04 --end 2026-11-06 --daily-at 13:00 --basis observed \
+  > daily-observed.csv
+```
+
+Then read it with pandas:
+
+```python
+import pandas as pd
+
+df = pd.read_csv("daily-observed.csv", comment="#")
+df["decision_time"] = pd.to_datetime(df["decision_time"], utc=True)
+
+print(df[["decision_time", "value_norm"]])
+```
+
+November 4 remains missing (`NaN`), followed by `42.0` and `45.0` for November 5 and 6. The `comment="#"` argument skips the attribution line when parsing; the original CSV retains it.
+
+Pandas is optional and is not a vintagelog dependency.
+
 Compare with `basis=assumed` (an **estimate for historical analysis only**, explicitly labelled `is_estimate=True`):
 
 ```bash
