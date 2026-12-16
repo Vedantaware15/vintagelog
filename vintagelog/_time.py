@@ -105,16 +105,17 @@ def make_run_id(started: datetime) -> str:
 def _find_dst_transition_utc(lo: datetime, hi: datetime, tz: Any) -> datetime:
     """Binary-search the exact UTC instant (microsecond resolution) where ``tz`` changes offset."""
     off_lo = lo.astimezone(tz).utcoffset()
-    lo_us = int(lo.timestamp() * 1_000_000)
-    hi_us = int(hi.timestamp() * 1_000_000)
+    tick = timedelta(microseconds=1)
+    lo_us = 0
+    hi_us = (hi - lo) // tick
     while lo_us < hi_us:
         mid_us = (lo_us + hi_us) // 2
-        mid = datetime.fromtimestamp(mid_us / 1_000_000, tz=UTC)
+        mid = lo + mid_us * tick
         if mid.astimezone(tz).utcoffset() == off_lo:
             lo_us = mid_us + 1
         else:
             hi_us = mid_us
-    return datetime.fromtimestamp(lo_us / 1_000_000, tz=UTC)
+    return lo + lo_us * tick
 
 
 def resolve_local_cutoff(
