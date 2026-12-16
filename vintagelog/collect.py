@@ -25,7 +25,7 @@ import json
 import os
 import platform
 import urllib.parse
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -280,6 +280,8 @@ def collect_source(
             raw_parsed = spec.parse(res.body, page_received)
             if isinstance(raw_parsed, (str, bytes, Mapping)):
                 raise ParseError("parser must return a list of observation objects")
+            if isinstance(raw_parsed, Set):
+                raise ParseError("parser must return observations in order, not a set")
             if not isinstance(raw_parsed, Sequence | list):
                 raw_parsed = list(raw_parsed)
             for obs in raw_parsed:
