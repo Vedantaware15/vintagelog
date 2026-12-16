@@ -835,12 +835,16 @@ class Store:
         source: str | None = None,
         *,
         include_receipts: bool = True,
+        required_fields: Sequence[str] = (),
     ) -> Iterator[dict[str, Any]]:
-        """Yield all observation records (including materialized confirmation receipts by default)."""
+        """Yield observations, checking requested fields before materializing receipts."""
         for src_id in self._source_ids_with_obs(source):
             obs_by_key: dict[tuple[str, int], dict[str, Any]] = {}
             for f in self.obs_files(src_id):
                 for row in self._query_jsonl(f):
+                    for field in required_fields:
+                        if field not in row:
+                            raise ValueError(f"{f}: missing observation field {field!r}")
                     rid = row.get("run_id")
                     if rid is not None and not isinstance(rid, str):
                         raise ValueError(f"invalid run_id: {rid!r}")
