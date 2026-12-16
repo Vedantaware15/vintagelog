@@ -517,6 +517,21 @@ class HttpTest(unittest.TestCase):
         self.assertEqual([a.status for a in r.attempts], [429, 429, 200])
         self.assertEqual(r.server_date, datetime(2026, 11, 6, 0, 30, 0, tzinfo=UTC))
 
+    def test_oversized_200_is_not_retried(self) -> None:
+        sleeps: list[float] = []
+        result = fetch(
+            "https://example.invalid/x",
+            opener=lambda req, timeout: self.Resp(200, b"12345", {}),
+            max_bytes=4,
+            attempts=3,
+            sleep=sleeps.append,
+        )
+        self.assertFalse(result.ok)
+        self.assertIsNone(result.body)
+        self.assertEqual(result.error, "response larger than 4 bytes")
+        self.assertEqual([attempt.status for attempt in result.attempts], [200])
+        self.assertEqual(sleeps, [])
+
     def test_geo_block_is_not_retried(self) -> None:
         def opener(req: Any, timeout: float) -> Any:
             del timeout
