@@ -421,5 +421,5 @@ def replay(src: Mapping[str, Any]) -> FetchResult:
         else:
             res.body = body
     elif res.error is None:
-        res.error = f"HTTP {res.status}"
+        res.error = f"HTTP {res.status}" if res.status is not None else "worker: no HTTP response"
     return res

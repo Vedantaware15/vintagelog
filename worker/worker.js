@@ -480,7 +480,8 @@ async function fetchSource(source, userAgent, d) {
       });
       status = typeof resp.status === "number" ? resp.status : null;
       if (resp.type === "opaqueredirect" || (status !== null && status >= 300 && status < 400)) {
-        error = status ? `HTTP ${status} (redirect refused)` : "redirect refused";
+        const reason = status === 304 ? "not modified" : "redirect refused";
+        error = status ? `HTTP ${status} (${reason})` : reason;
         await cancelBodyQuietly(resp);
       } else if (status === 200) {
         const buf = await readBoundedBody(resp, MAX_BYTES);
