@@ -46,7 +46,7 @@ jobs:
 
       - name: Install vintagelog (standard library only, no dependencies)
         working-directory: code
-        # In a standalone data repository, use: python -m pip install --no-deps "vintagelog==0.1.0"
+        # In a standalone data repository, use: python -m pip install --no-deps "vintagelog==0.1.2"
         run: python -m pip install --no-deps -e .
 
       - name: Prepare data branch (vintagelog-data)
