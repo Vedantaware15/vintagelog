@@ -55,6 +55,23 @@ class CliTest(unittest.TestCase):
             rc = cli.main(argv)
         return rc, buf.getvalue()
 
+    def test_check_and_asof_report_invalid_store_data(self) -> None:
+        for command in ("check", "asof"):
+            args = [command, "--store", str(self.store)]
+            if command == "asof":
+                args.extend(["--series", "altme.fng", "--at", "2026-11-06T01:00:00Z"])
+            err = io.StringIO()
+            target = "vintagelog.cli.load.rows" if command == "asof" else "vintagelog.cli.quality.report"
+            with (
+                self.subTest(command=command),
+                mock.patch(target, side_effect=ValueError("bad record")),
+                contextlib.redirect_stderr(err),
+            ):
+                rc, _ = self._run_cli(args)
+                self.assertEqual(rc, 2)
+                self.assertIn("bad record", err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
+
     def test_verify_command_passes_and_detects_tampering(self) -> None:
         rc, out = self._run_cli(["verify", "--store", str(self.store)])
         self.assertEqual(rc, 0)
