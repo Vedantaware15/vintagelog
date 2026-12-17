@@ -6,6 +6,8 @@ All notable changes to `vintagelog` will be documented in this file.
 
 Point-in-time fixes. Stores written by earlier versions read as before, except where noted.
 
+- The Worker now marks oversized sources as failed before saving a run, preserving smaller responses that fit the delivery budget.
+
 - Queries treat receipts as the same state only when value, normalised value, normalised unit, validation and issues all match. A change to `scale` or `unit_norm` in the config now shows in `as_of`, `vintage_as_of` and `daily` from the receipt that carried it, instead of the older normalisation.
 - Values are compared by JSON type as well as content, so `true`, `1` and `1.0` are different. The collector stores a change between them as a revision, and queries, quality reports and derived revision logs treat it as one.
 - `assumed_lag` (TOML `assumed_lag_hours`) has no default any more. When a source does not set it, backfilled rows are dated from `published_time`, or from the time they were received, instead of from `event_time` with a zero lag. Set `assumed_lag_hours = 0` to keep the old behaviour for a source.

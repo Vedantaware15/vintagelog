@@ -594,7 +594,26 @@ async function collect(env, cron, scheduledTime) {
     finished: iso(finished),
     sources,
   };
-  await env.VINTAGELOG_KV.put(`run/${rec.run_id}`, JSON.stringify(rec), { expirationTtl: keepSeconds });
+  // Reserve the full response envelope, including a worst-case escaped KV cursor.
+  // Keep the configured source order in the record, shedding the largest bodies first.
+  const envelope = JSON.stringify({
+    worker: VERSION, now: rec.finished, runs: [], unsupported: [], unreadable_runs: [],
+    next_cursor: rec.run_id, continuation: '"'.repeat(MAX_CONTINUATION_LENGTH), more: false,
+  });
+  const budget = positiveNumber(d.maxWireBytes, MAX_WIRE_BYTES) - utf8Bytes(envelope);
+  let encoded = JSON.stringify(rec);
+  if (utf8Bytes(encoded) > budget) {
+    const candidates = sources.filter(s => s.body_b64).sort((a, b) => b.body_b64.length - a.body_b64.length);
+    for (const source of candidates) {
+      source.body_b64 = null;
+      source.body_sha256 = null;
+      source.bytes = null;
+      source.error = "response too large to deliver";
+      encoded = JSON.stringify(rec);
+      if (utf8Bytes(encoded) <= budget) break;
+    }
+  }
+  await env.VINTAGELOG_KV.put(`run/${rec.run_id}`, encoded, { expirationTtl: keepSeconds });
   return rec;
 }
 

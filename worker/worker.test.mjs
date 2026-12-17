@@ -429,7 +429,10 @@ test("paginates GET /runs by encoded byte budget and reports single oversized ru
     },
   });
 
-  await worker.scheduled({ cron: "0 * * * *", scheduledTime: tLarge }, makeFixed(body6MiB, tLarge));
+  const mixed = makeFixed(body6MiB, tLarge);
+  mixed.VINTAGELOG_SOURCES = JSON.stringify([["altme_fng", FNG], ["small", FNG + "&small=1"]]);
+  mixed.TEST_DEPS.fetch = async url => new Response(String(url).endsWith("&small=1") ? "healthy" : body6MiB);
+  await worker.scheduled({ cron: "0 * * * *", scheduledTime: tLarge }, mixed);
   await worker.scheduled({ cron: "0 * * * *", scheduledTime: tSmall }, makeFixed('{"data":[{"value":"50"}]}', tSmall));
 
   const keys = [...kv.data.keys()].sort();
@@ -441,7 +444,18 @@ test("paginates GET /runs by encoded byte budget and reports single oversized ru
   serveEnv.VINTAGELOG_KV = kv;
   const token = await jwt(oidcKeys.privateKey);
 
-  // Real 8 MiB shared wire budget: 6 MiB base64 run (> 8 MiB encoded) is reported as unsupported with its id
+  const delivered = await (await get(serveEnv, "/runs", token)).json();
+  assert.deepEqual(delivered.unsupported, []);
+  const [big, small] = delivered.runs[0].sources;
+  assert.equal(big.error, "response too large to deliver");
+  assert.equal(big.body_b64, null);
+  assert.equal(small.error, null);
+  assert.equal(Buffer.from(small.body_b64, "base64").toString(), "healthy");
+
+  // Older records already stored over budget must still be reported as unsupported.
+  largeRec.sources.pop();
+  largeRec.sources[0].body_b64 = Buffer.from(body6MiB).toString("base64");
+  await kv.put(keys[0], JSON.stringify(largeRec));
   const r1 = await get(serveEnv, "/runs", token);
   assert.equal(r1.status, 200);
   const doc1 = await r1.json();
