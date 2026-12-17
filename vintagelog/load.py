@@ -305,6 +305,27 @@ def as_of(
     return vintage[-1][0] if vintage else None
 
 
+def _receipt_schedule(
+    series_rows: list[dict[str, Any]], basis: str
+) -> tuple[dict[datetime, list[dict[str, Any]]], list[tuple[datetime, datetime]]]:
+    # A chain can change only when a receipt becomes eligible. Under the
+    # assumed basis the original and revision thresholds can differ. Schedule
+    # both and let _effective_chain decide which actually applies.
+    by_event: dict[datetime, list[dict[str, Any]]] = defaultdict(list)
+    changes: list[tuple[datetime, datetime]] = []
+    for row in series_rows:
+        event = parse_utc(str(row["event_time"]))
+        by_event[event].append(row)
+        known = _known_from_dt(row, basis, is_revision=False)
+        changes.append((known, event))
+        if basis == "assumed":
+            revision = max(known, strict_eligible_at(str(row["first_observed_time"])))
+            if revision != known:
+                changes.append((revision, event))
+    changes.sort()
+    return by_event, changes
+
+
 def daily(
     series_rows: list[dict[str, Any]],
     start: date,
@@ -336,21 +357,7 @@ def daily(
     if start > end:
         return out
 
-    # A chain can change only when a receipt becomes eligible. Under the
-    # assumed basis the original and revision thresholds can differ. Schedule
-    # both and let _effective_chain decide which actually applies.
-    by_event: dict[datetime, list[dict[str, Any]]] = defaultdict(list)
-    changes: list[tuple[datetime, datetime]] = []
-    for row in series_rows:
-        event = parse_utc(str(row["event_time"]))
-        by_event[event].append(row)
-        known = _known_from_dt(row, basis, is_revision=False)
-        changes.append((known, event))
-        if basis == "assumed":
-            revision = max(known, strict_eligible_at(str(row["first_observed_time"])))
-            if revision != known:
-                changes.append((revision, event))
-    changes.sort()
+    by_event, changes = _receipt_schedule(series_rows, basis)
     cursor = 0
     latest: datetime | None = None
     selected: tuple[dict[str, Any], datetime] | None = None

@@ -219,6 +219,23 @@ decision_time,value_norm,event_time,reference_period,known_from,age_h,backfill,b
 2026-11-06T13:00:00.000000Z,45.0,2026-11-05T00:00:00Z,2026-11-05,2026-11-06T08:00:00.500000Z,37.0,False,observed,False
 ```
 
+### Join at decision times with pandas (optional)
+
+Install `pip install "vintagelog[pandas]"`. Given a loaded store and a DataFrame
+with a timezone-aware `date` column, join a single series without looking ahead:
+
+```python
+from vintagelog import load
+from vintagelog.pandas import as_of_join
+
+joined = as_of_join(frame, load.rows(store, series_id), on="date")
+```
+
+Omit `on` for a timezone-aware datetime index. The returned frame adds
+`value_norm` (missing before the first known value) and `is_estimate`.
+The default uses observed availability. Use `basis="assumed"` only for
+historical estimates. Rename existing output columns before joining.
+
 ### Read the daily CSV with pandas (optional)
 
 Save the strict-observed CSV to `daily-observed.csv`:
