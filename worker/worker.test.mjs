@@ -746,6 +746,16 @@ test("rejects unallowed source origins, credentials in URLs, private hosts, and 
   assert.equal(rec.sources[0].attempts.length, 1);
 });
 
+test("a 304 reports not modified without retrying", async () => {
+  const kv = new FakeKV();
+  const { env } = makeEnv({ [FNG]: [[304, null]] }, { kv, sources: [["altme_fng", FNG]] });
+  await worker.scheduled({ cron: "x", scheduledTime: T0 }, env);
+  const [source] = JSON.parse([...kv.data.values()][0]).sources;
+  assert.equal(source.http_status, 304);
+  assert.equal(source.error, "HTTP 304 (not modified)");
+  assert.equal(source.attempts.length, 1);
+});
+
 test("worker version matches Python package and worker/package.json", () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const pkgJson = JSON.parse(readFileSync(resolve(here, "package.json"), "utf8"));

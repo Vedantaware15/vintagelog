@@ -130,6 +130,12 @@ class WorkerPathTest(unittest.TestCase):
         self.fng = fng_body(T0, [40, 38])
         self.metrics = snapshot_metrics_body("2026-11-06T00:00:00.000Z")
 
+    def test_replay_without_http_status(self) -> None:
+        source = {"url": "https://example.com/data", "http_status": None}
+        self.assertEqual(landing.replay(source).error, "worker: no HTTP response")
+        self.assertEqual(landing.replay({**source, "error": "timeout"}).error, "timeout")
+        self.assertEqual(landing.replay({**source, "http_status": 503}).error, "HTTP 503")
+
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
