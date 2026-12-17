@@ -5,18 +5,25 @@ from __future__ import annotations
 import re
 import secrets
 from collections.abc import Mapping
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import Any
 
 _SUBSECOND_RE = re.compile(r"[Tt ]\d{2}:\d{2}:\d{2}[.,]\d+")
 NONEXISTENT_POLICIES = frozenset({"shift_forward", "shift_backward", "raise"})
 
 
+def _convert_timezone(value: datetime, target: tzinfo) -> datetime:
+    try:
+        return value.astimezone(target)
+    except OverflowError as exc:
+        raise ValueError("timestamp is outside the supported UTC date range") from exc
+
+
 def parse_utc(value: str) -> datetime:
     """Parse a timezone-aware ISO-8601 timestamp string and convert it to UTC.
 
     Raises ``ValueError`` if ``value`` is not a string, cannot be parsed, or lacks a timezone
-    offset.
+    offset, or converts outside the supported UTC date range.
     """
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"expected timezone-aware ISO-8601 string, got {value!r}")
@@ -26,7 +33,7 @@ def parse_utc(value: str) -> datetime:
     dt = datetime.fromisoformat(cleaned)
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError(f"naive timestamp is not allowed: {value!r}")
-    return dt.astimezone(UTC)
+    return _convert_timezone(dt, UTC)
 
 
 def has_subsecond_precision(value: str) -> bool:
@@ -161,6 +168,8 @@ def resolve_local_cutoff(
         - ``"shift_backward"``: one microsecond before the transition (last valid instant before
           the gap).
         - ``"raise"``: raise ``ValueError``.
+
+    Raises ``ValueError`` if timezone conversion exceeds the supported date range.
     """
     if nonexistent not in NONEXISTENT_POLICIES:
         raise ValueError(f"nonexistent must be one of {sorted(NONEXISTENT_POLICIES)}")
@@ -170,8 +179,8 @@ def resolve_local_cutoff(
     local = datetime.combine(d, decision_time)
     if local.utcoffset() is None:
         raise ValueError(f"decision_time tzinfo {tz!r} returned undefined utcoffset on {d.isoformat()}")
-    utc = local.astimezone(UTC)
-    roundtrip = utc.astimezone(tz)
+    utc = _convert_timezone(local, UTC)
+    roundtrip = _convert_timezone(utc, tz)
     if roundtrip.date() != d or roundtrip.time() != decision_time.replace(tzinfo=None, fold=0):
         # Nonexistent local time (DST spring-forward gap).
         if nonexistent == "raise":
@@ -179,8 +188,8 @@ def resolve_local_cutoff(
                 f"nonexistent local time {d.isoformat()}T{decision_time.replace(tzinfo=None).isoformat()} "
                 f"in timezone {tz}"
             )
-        t0 = local.replace(fold=0).astimezone(UTC)
-        t1 = local.replace(fold=1).astimezone(UTC)
+        t0 = _convert_timezone(local.replace(fold=0), UTC)
+        t1 = _convert_timezone(local.replace(fold=1), UTC)
         lo, hi = (t0, t1) if t0 <= t1 else (t1, t0)
         if lo == hi:
             # Fixed-offset or degenerate tzinfo; fall back to utc.
