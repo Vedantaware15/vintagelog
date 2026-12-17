@@ -16,6 +16,7 @@ Point-in-time fixes. Stores written by earlier versions read as before, except w
 - Two rows with the same `(run_id, source_order)` in one source are now an integrity error on read and a problem in `vintagelog verify`. A collection retry that reuses a run id with a different value for a record is refused instead of counted as unchanged.
 - When hard links are not available, a raw archive that already exists is compared with the new body instead of failing with `FileExistsError`.
 - `manifest.json` entries take size, digest and row count from one read of each file.
+- Direct collection now refuses redirects by default, matching the Worker: a configured source whose URL redirects will fail until its URL is updated to the final destination.
 
 ## 0.1.2 — 2026-12-16
 
