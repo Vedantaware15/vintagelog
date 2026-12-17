@@ -345,8 +345,11 @@ See the step-by-step [Deployment Guide](https://github.com/javadzareei/vintagelo
 
 ## Related tools
 
+- [coordledger](https://github.com/javadzareei/coordledger): a fail-closed "may I run this?" gate for AI agents and people sharing one machine.
 - [overfit-audit](https://github.com/javadzareei/overfit-audit): tells you how much of your best backtest is selection luck.
 - [rawseal](https://github.com/javadzareei/rawseal): crash-safe archive for raw event streams.
+- [reprojob](https://github.com/javadzareei/reprojob): runs a job and writes a manifest of what ran, with hashes of its inputs, outputs and environment.
+- [review-ledger](https://github.com/javadzareei/review-ledger): two LLMs review your code, one checks the other's findings, and you read only the disagreements and open questions.
 
 ## Contributing
 
