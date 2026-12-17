@@ -118,7 +118,8 @@ def report(
     status = status_doc.get("sources", {})
 
     by_series: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in store.observations():
+    required = ("series", "event_time", "first_observed_time", "backfill", "value", "validation")
+    for row in store.observations(required_fields=required):
         by_series[row["series"]].append(row)
 
     series_out: dict[str, Any] = {}
@@ -171,7 +172,7 @@ def report(
                 [
                     (
                         _parse_iso(r["first_observed_time"])
-                        - _parse_iso(r["published_time"] or r["event_time"])
+                        - _parse_iso(r.get("published_time") or r["event_time"])
                     ).total_seconds()
                     for r in forward
                 ]
