@@ -4,6 +4,8 @@ All notable changes to `vintagelog` will be documented in this file.
 
 ## Unreleased
 
+- Added `collect --worker-after RUN_ID` to replay older Worker runs beyond the automatic overlap.
+
 Point-in-time fixes. Stores written by earlier versions read as before, except where noted.
 
 - The Worker now marks oversized sources as failed before saving a run, preserving smaller responses that fit the delivery budget.
