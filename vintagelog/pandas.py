@@ -47,7 +47,7 @@ def as_of_join(
         right = pd.DataFrame(timeline, columns=["at", "value_norm"])
         right["at"] = pd.DatetimeIndex(right["at"]).as_unit("us")
         joined = pd.merge_asof(left, right, on="at", direction="backward")
-        result["value_norm"] = joined.set_axis(left.index).sort_index()["value_norm"].array
+        result["value_norm"] = joined.set_axis(left.index, axis="index").sort_index()["value_norm"].array
     else:
         result["value_norm"] = float("nan")
     result["is_estimate"] = basis == "assumed"
