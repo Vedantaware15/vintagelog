@@ -30,6 +30,13 @@ jobs:
         run: python -m pytest -q
       - name: Assert offline quickstart CLI outputs
         run: python tests/test_quickstart_cli.py vintagelog
+      # The core stays dependency-free, so the optional pandas joins are tested once, on Python 3.13,
+      # after the core tests have run without pandas. Wheels only, at a pinned version (bump by hand).
+      - name: Run the optional pandas tests
+        if: matrix.python-version == '3.13'
+        run: |
+          python -m pip install --only-binary=":all:" pandas==3.1.2
+          python -m pytest -q tests/test_pandas.py
 
   worker:
     runs-on: ubuntu-latest
