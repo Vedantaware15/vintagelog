@@ -27,7 +27,7 @@ import platform
 import time
 import urllib.parse
 import warnings
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -303,6 +303,8 @@ def collect_source(
             raw_parsed = spec.parse(res.body, page_received)
             if isinstance(raw_parsed, (str, bytes, Mapping)):
                 raise ParseError("parser must return a list of observation objects")
+            if isinstance(raw_parsed, Set):
+                raise ParseError("parser must return observations in order, not a set")
             if not isinstance(raw_parsed, Sequence | list):
                 raw_parsed = list(raw_parsed)
             for obs in raw_parsed:
@@ -1065,6 +1067,7 @@ def pull_worker(
     token: Callable[[], str],
     now: Callable[[], datetime],
     worker_allowed_origins: Collection[str] | None = None,
+    worker_after: str | None = None,
     cursor_overlap: timedelta = DEFAULT_CURSOR_OVERLAP,
     pending_horizon: timedelta = DEFAULT_PENDING_HORIZON,
 ) -> list[dict[str, Any]]:
@@ -1153,6 +1156,11 @@ def pull_worker(
             landing.parse_run_id_utc(item["run_id"]) for item in active_pending
         ) - timedelta(seconds=1)
         after = min_p.strftime("%Y%m%dT%H%M%SZ")
+
+    if worker_after is not None:
+        landing.parse_run_id_utc(worker_after)
+        # Backfill may extend the window, never skip pending or recent runs.
+        after = min(after, worker_after) if after is not None else worker_after
 
     done: list[dict[str, Any]] = []
     unsupported_batch: list[dict[str, Any]] = []
@@ -1430,6 +1438,7 @@ def process(
     worker_repository: str | None = None,
     worker_allowed_origins: Collection[str] | None = None,
     worker_oidc_request_origins: Collection[str] | None = None,
+    worker_after: str | None = None,
     cursor_overlap: timedelta = DEFAULT_CURSOR_OVERLAP,
     direct_if_older: timedelta | None = None,
     fetcher: Fetcher | None = None,
@@ -1476,6 +1485,7 @@ def process(
                     token=token_fn,
                     now=now,
                     worker_allowed_origins=worker_allowed_origins,
+                    worker_after=worker_after,
                     cursor_overlap=cursor_overlap,
                 )
             refused = _refused_in_worker_runs(out["worker_runs"])
