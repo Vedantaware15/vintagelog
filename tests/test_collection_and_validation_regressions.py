@@ -688,6 +688,30 @@ class VL04RegressionsTest(unittest.TestCase):
         )
         self.assertEqual(pulled_urls, [f"https://worker.example/runs?after={hw_id}"])
 
+        older = "20261105T100000Z-000000-abcdef12"
+        for requested, expected in ((older, older), ("20261106T100000Z", hw_id)):
+            collect.pull_worker(
+                store,
+                reg,
+                "https://worker.example",
+                worker_allowed_origins=["https://worker.example"],
+                collector_commit="abc",
+                get=_fake_get,
+                token=lambda: "a.b.c",
+                now=lambda: datetime(2026, 11, 6, 10, 0, tzinfo=UTC),
+                cursor_overlap=timedelta(0),
+                worker_after=requested,
+            )
+            self.assertEqual(pulled_urls[-1], f"https://worker.example/runs?after={expected}")
+            self.assertEqual(store.status()["worker"]["last_run_id"], hw_id)
+
+    def test_worker_after_rejects_disabled_worker_and_invalid_dates(self) -> None:
+        args = ["collect", "--config", str(REPO / "examples/quickstart.toml"), "--store", str(self.root)]
+        for url, cursor in (("", "20261106T080000Z"), ("https://worker.example", "20260230T080000Z")):
+            rc, _, err = _run_cli_capture([*args, "--worker", url, "--worker-after", cursor])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("--worker-after", err)
+
     # --- CLI collect exits non-zero when Worker pull fails without direct recovery ---------------
 
     def test_cli_collect_exits_nonzero_on_unrecovered_worker_pull_failure(self) -> None:
