@@ -40,6 +40,12 @@ If you propose adding a reusable parser or example source to `examples/`:
 2. Include `terms_url` and `attribution` in the source definition.
 3. Add a synthetic fixture in `tests/fixtures.py` and unit tests verifying parsing, unit normalization, `reference_period` (when applicable), and validation.
 
+## Recognition
+
+Every merged pull request is credited in [CONTRIBUTORS.md](CONTRIBUTORS.md) and
+in the release notes, and issue reports, reviews and discussion count as
+contributions too. [GOVERNANCE.md](GOVERNANCE.md#recognition) has the details.
+
 ## Code of Conduct
 
 Everyone who takes part in this project is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
