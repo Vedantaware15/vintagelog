@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+from tests.fixtures import Clock, FakeFetcher
 from vintagelog import cli, collect, http, landing, load, quality, sources
 from vintagelog._time import has_subsecond_precision, strict_eligible_at
 from vintagelog.store import Store, StoreIntegrityError, dumps, sha256_bytes
@@ -106,6 +107,26 @@ class VL04RegressionsTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_collector_rejects_unordered_parser_output(self) -> None:
+        """A set result must be reported as an unordered parser result."""
+        for result in (set(), frozenset()):
+            with self.subTest(result=result):
+                parser = mock.Mock(return_value=result)
+                spec = _dummy_source(parse=parser)
+                entry = collect.collect_source(
+                    Store(self.root),
+                    spec,
+                    run_id="20261105T120000Z-000000-11111111",
+                    backfill=False,
+                    fetcher=FakeFetcher(Clock(T0), {spec.url: (200, b"{}")}),
+                    collector_commit=None,
+                )
+                self.assertEqual(
+                    entry["error"], "parse: parser must return observations in order, not a set"
+                )
+                self.assertFalse(entry["usable_ok"])
+
 
     # --- Safe source IDs -------------------------------------------------------------------------
 
