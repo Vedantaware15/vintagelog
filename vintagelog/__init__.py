@@ -7,7 +7,7 @@ any point in time without look-ahead bias. Standard library only at runtime (Pyt
 
 from __future__ import annotations
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 DATASET = "vintagelog"
 SCHEMA_VERSION = 3
 
