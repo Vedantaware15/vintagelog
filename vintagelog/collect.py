@@ -608,6 +608,26 @@ def collect_source(
     return entry
 
 
+_StatusHistory = dict[str, dict[str, dict[str, Any]]]
+
+
+def _index_run(history: _StatusHistory, rec: Mapping[str, Any], event_time_fallback: str) -> None:
+    rid = str(rec.get("run_id") or "")
+    actor = _run_actor(rec)
+    rec_at = str(rec.get("finished") or rec.get("started") or event_time_fallback)
+    for src_entry in rec.get("sources") or ():
+        sid = str(src_entry.get("source") or "")
+        if not sid:
+            continue
+        key = rid or f"{rec_at}:{sid}"
+        history.setdefault(sid, {})[key] = _outcome_from_entry(
+            src_entry,
+            run_id=rid,
+            fetched_by=actor,
+            fallback_at=rec_at,
+        )
+
+
 def update_status(
     store: Store,
     registry: Registry,
@@ -617,6 +637,7 @@ def update_status(
     run_id: str,
     fetched_by: str,
     run_at: str | None = None,
+    history: _StatusHistory | None = None,
 ) -> dict[str, Any]:
     """Update ``status.json`` from chronologically ordered outcomes (usable vs transport success)."""
     doc = store.status()
@@ -625,23 +646,10 @@ def update_status(
     srcs: dict[str, Any] = doc.setdefault("sources", {})
     event_time_fallback = run_at or iso(now) or ""
 
-    # Gather historical outcomes from persisted runs/ once per update_status call.
-    runs_by_source: dict[str, dict[str, dict[str, Any]]] = {}
-    for rec in store.runs():
-        rid = str(rec.get("run_id") or "")
-        actor = _run_actor(rec)
-        rec_at = str(rec.get("finished") or rec.get("started") or event_time_fallback)
-        for src_entry in rec.get("sources") or ():
-            sid = str(src_entry.get("source") or "")
-            if not sid:
-                continue
-            key = rid or f"{rec_at}:{sid}"
-            runs_by_source.setdefault(sid, {})[key] = _outcome_from_entry(
-                src_entry,
-                run_id=rid,
-                fetched_by=actor,
-                fallback_at=rec_at,
-            )
+    if history is None:
+        history = {}
+        for rec in store.runs():
+            _index_run(history, rec, event_time_fallback)
 
     for e in entries:
         sid = e["source"]
@@ -653,7 +661,7 @@ def update_status(
 
         # Merge persisted runs/, prior status outcomes (for direct update_status calls), and new entry.
         merged: dict[str, dict[str, Any]] = {}
-        for k, outcome in runs_by_source.get(sid, {}).items():
+        for k, outcome in history.get(sid, {}).items():
             merged[k] = outcome
         prior_outcomes = st.get("outcomes")
         if isinstance(prior_outcomes, list):
@@ -701,6 +709,9 @@ def update_status(
         )
         if len(ordered) > _MAX_STORED_OUTCOMES:
             ordered = ordered[-_MAX_STORED_OUTCOMES:]
+
+        # Older outcomes cannot re-enter the newest window as more runs arrive.
+        history[sid] = {str(o.get("run_id") or o["at"]): o for o in ordered}
 
         # Derive last_ok (usable), last_transport_ok, last_error, and chronological failure streak.
         usable_ok_list = [o for o in ordered if o.get("ok")]
@@ -848,6 +859,7 @@ def ingest_worker_run(
     *,
     collector_commit: str | None,
     now: datetime,
+    history: _StatusHistory | None = None,
 ) -> dict[str, Any]:
     """Replay one Worker run into ``store`` through the same parsing and validation pipeline.
 
@@ -895,7 +907,9 @@ def ingest_worker_run(
         record["ignored_sources"] = ignored
     store.append_run(f"{run_id[:4]}-{run_id[4:6]}", record)
     run_at = rec.get("finished") or rec.get("started") or iso(now)
-    update_status(store, registry, entries, now, run_id=run_id, fetched_by="worker", run_at=run_at)
+    update_status(
+        store, registry, entries, now, run_id=run_id, fetched_by="worker", run_at=run_at, history=history
+    )
     return record
 
 
@@ -907,6 +921,7 @@ def _record_unsupported_worker_run(
     collector_commit: str | None,
     worker_version: str | None,
     now: datetime,
+    history: _StatusHistory | None = None,
 ) -> dict[str, Any]:
     rid = str(u["run_id"])
     fallback_dt = landing.parse_run_id_utc(rid)
@@ -979,7 +994,10 @@ def _record_unsupported_worker_run(
         record["ignored_sources"] = ignored
     store.append_run(f"{rid[:4]}-{rid[4:6]}", record)
     if entries:
-        update_status(store, registry, entries, now, run_id=rid, fetched_by="worker", run_at=finished_str)
+        update_status(
+            store, registry, entries, now, run_id=rid, fetched_by="worker", run_at=finished_str,
+            history=history,
+        )
     return record
 
 
@@ -1004,12 +1022,18 @@ def pull_worker(
     """
     if cursor_overlap < timedelta(0):
         raise ValueError("cursor_overlap must be non-negative")
-    seen = {r["run_id"] for r in store.runs() if r.get("trigger") == landing.TRIGGER}
+    seen: set[str] = set()
+    history: _StatusHistory = {}
+    now_dt = now().astimezone(UTC)
+    fallback = iso(now_dt) or ""
+    for rec in store.runs():
+        if rec.get("trigger") == landing.TRIGGER:
+            seen.add(rec["run_id"])
+        _index_run(history, rec, fallback)
     prev_high_water = max(seen) if seen else None
 
     prior_doc = store.status()
     prior_w = prior_doc.get("worker") if isinstance(prior_doc.get("worker"), dict) else {}
-    now_dt = now().astimezone(UTC)
 
     active_pending: list[dict[str, str]] = []
     recorded_gaps: list[dict[str, Any]] = [
@@ -1095,7 +1119,10 @@ def pull_worker(
             if not is_unsupported:
                 if rid not in seen:
                     done.append(
-                        ingest_worker_run(store, registry, item, collector_commit=collector_commit, now=now())
+                        ingest_worker_run(
+                            store, registry, item, collector_commit=collector_commit, now=now(),
+                            history=history,
+                        )
                     )
                     if prev_high_water is not None and rid < prev_high_water:
                         late_runs_recovered += 1
@@ -1109,6 +1136,7 @@ def pull_worker(
                             item,
                             collector_commit=collector_commit,
                             worker_version=version,
+                            history=history,
                             now=now(),
                         )
                     )
