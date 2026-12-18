@@ -42,7 +42,7 @@
 //
 // Tests: node --test worker/worker.test.mjs
 
-export const PACKAGE_VERSION = "0.1.2";
+export const PACKAGE_VERSION = "0.2.0";
 export const VERSION = `vintagelog-worker-${PACKAGE_VERSION}`;
 export const DEFAULT_USER_AGENT = `vintagelog-worker/${PACKAGE_VERSION} (point-in-time data collector; Cloudflare Worker)`;
 const DEFAULT_OIDC_ISSUER = "https://token.actions.githubusercontent.com";

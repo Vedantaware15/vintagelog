@@ -4,6 +4,10 @@ All notable changes to `vintagelog` will be documented in this file.
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-18
+
+New features, point-in-time fixes and a safer default for direct collection. Read the notes on `assumed_lag` and redirects before upgrading.
+
 - Added `collect --worker-after RUN_ID` to replay older Worker runs beyond the automatic overlap.
 - Worker pulls now read run history once and reuse the latest outcomes across imported runs.
 - Added an optional pandas extra and `vintagelog.pandas.as_of_join` for point-in-time joins.
@@ -12,9 +16,7 @@ All notable changes to `vintagelog` will be documented in this file.
 Point-in-time fixes. Stores written by earlier versions read as before, except where noted.
 
 - `vintagelog asof` reports timestamps outside the supported UTC date range without a traceback. `vintagelog verify` reports out-of-range manifest timestamps as invalid.
-
 - The Worker now marks oversized sources as failed before saving a run, preserving smaller responses that fit the delivery budget.
-
 - Queries treat receipts as the same state only when value, normalised value, normalised unit, validation and issues all match. A change to `scale` or `unit_norm` in the config now shows in `as_of`, `vintage_as_of` and `daily` from the receipt that carried it, instead of the older normalisation.
 - Values are compared by JSON type as well as content, so `true`, `1` and `1.0` are different. The collector stores a change between them as a revision, and queries, quality reports and derived revision logs treat it as one.
 - `assumed_lag` (TOML `assumed_lag_hours`) has no default any more. When a source does not set it, backfilled rows are dated from `published_time`, or from the time they were received, instead of from `event_time` with a zero lag. Set `assumed_lag_hours = 0` to keep the old behaviour for a source.
@@ -25,7 +27,20 @@ Point-in-time fixes. Stores written by earlier versions read as before, except w
 - Two rows with the same `(run_id, source_order)` in one source are now an integrity error on read and a problem in `vintagelog verify`. A collection retry that reuses a run id with a different value for a record is refused instead of counted as unchanged.
 - When hard links are not available, a raw archive that already exists is compared with the new body instead of failing with `FileExistsError`.
 - `manifest.json` entries take size, digest and row count from one read of each file.
+- Direct collection refuses literal loopback, private, link-local and reserved hosts (including numeric IPv4 forms and IPv6 literals that embed such an address) before connecting, using the same rules as the Worker. A public DNS name that resolves to a private address is still a deployment decision; see `SECURITY.md`.
+- A parser that returns a set or frozenset is recorded as a parse error, because its order is not defined. Lists, tuples and generators work as before.
+- The Worker labels an HTTP 304 as not modified, and replay reports a missing HTTP response when a run has neither a status nor an error.
+- Quality report errors name the source file and the missing field.
+- `vintagelog asof` and `vintagelog check` report data errors on stderr with exit status 2 instead of a traceback.
+- Locating a UTC offset change keeps microsecond precision instead of going through floating-point epoch seconds.
 - Direct collection now refuses redirects by default, matching the Worker: a configured source whose URL redirects will fail until its URL is updated to the final destination.
+
+Documentation, tests and project files.
+
+- Version strings in the Python package and the Worker move to 0.2.0 together.
+- A recipe for reading point-in-time CSV exports in pandas, the retry boundary for oversized HTTP 200 responses, install examples for the current release, and the full list of related tools.
+- Tests compare point-in-time queries with a seeded reference implementation, cover the JSON records parser options and invalid source definitions field by field, and CI runs the optional pandas tests.
+- Issue forms, a pull request template, a governance document, a root roadmap with the current status, a pinned PyPI publish action, a weekly Dependabot check for GitHub Actions and a CONTRIBUTORS.md file.
 
 ## 0.1.2 — 2026-12-16
 
