@@ -358,10 +358,12 @@ See the step-by-step [Deployment Guide](https://github.com/javadzareei/vintagelo
 ## Contributing
 
 - **Try the demo, no pull request needed.** If the [offline quickstart](https://github.com/javadzareei/vintagelog#quickstart-offline-synthetic-store) is hard to follow, [open an issue](https://github.com/javadzareei/vintagelog/issues/new/choose) with your OS, Python version, and the first command or explanation that tripped you up. The bundled synthetic store is enough; please don't upload private data or credentials.
-- **Use the output in a notebook.** Start with [issue #7](https://github.com/javadzareei/vintagelog/issues/7): a small pandas recipe that reads the demo's daily CSV, keeps timestamps in UTC, and shows the missing day and the `42 → 45` revision. A docs-only example for one library is a useful first step; no new core dependency is needed.
-- **Improve the tests.** [Issue #9](https://github.com/javadzareei/vintagelog/issues/9) is a good way to get familiar with the regression suite. Rename tests by the behavior they exercise without changing the assertions.
+- [Good first issues nobody has opened a pull request for yet](https://github.com/javadzareei/vintagelog/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22%20-linked%3Apr).
+  Each one names the code to change and how to check the result.
+- [Help wanted](https://github.com/javadzareei/vintagelog/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22help%20wanted%22%20-linked%3Apr): larger tasks. Please comment with your plan before
+  you start.
 
-See [CONTRIBUTING.md](https://github.com/javadzareei/vintagelog/blob/main/CONTRIBUTING.md) for setup and checks, or browse [all open issues](https://github.com/javadzareei/vintagelog/issues).
+Comment on the issue before you start so two people don't work on the same change. See [CONTRIBUTING.md](https://github.com/javadzareei/vintagelog/blob/main/CONTRIBUTING.md) for setup and checks, or browse [all open issues](https://github.com/javadzareei/vintagelog/issues). Every merged pull request is credited to its author in the GitHub release notes.
 
 ## Development disclosure
 

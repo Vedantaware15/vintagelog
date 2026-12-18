@@ -5,10 +5,12 @@ All notable changes to `vintagelog` will be documented in this file.
 ## Unreleased
 
 - Added `collect --worker-after RUN_ID` to replay older Worker runs beyond the automatic overlap.
-
+- Worker pulls now read run history once and reuse the latest outcomes across imported runs.
 - Daily queries now sweep receipt eligibility times instead of rebuilding every vintage for every day.
 
 Point-in-time fixes. Stores written by earlier versions read as before, except where noted.
+
+- `vintagelog asof` reports timestamps outside the supported UTC date range without a traceback. `vintagelog verify` reports out-of-range manifest timestamps as invalid.
 
 - The Worker now marks oversized sources as failed before saving a run, preserving smaller responses that fit the delivery budget.
 
