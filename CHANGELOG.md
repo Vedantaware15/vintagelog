@@ -4,11 +4,13 @@ All notable changes to `vintagelog` will be documented in this file.
 
 ## Unreleased
 
+- Worker pulls now read run history once and reuse the latest outcomes across imported runs.
 - Added an optional pandas extra and `vintagelog.pandas.as_of_join` for point-in-time joins.
-
 - Daily queries now sweep receipt eligibility times instead of rebuilding every vintage for every day.
 
 Point-in-time fixes. Stores written by earlier versions read as before, except where noted.
+
+- `vintagelog asof` reports timestamps outside the supported UTC date range without a traceback. `vintagelog verify` reports out-of-range manifest timestamps as invalid.
 
 - The Worker now marks oversized sources as failed before saving a run, preserving smaller responses that fit the delivery budget.
 
