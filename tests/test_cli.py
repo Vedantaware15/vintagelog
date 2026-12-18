@@ -173,6 +173,32 @@ class CliTest(unittest.TestCase):
                 ]
             )
 
+    def test_asof_reports_utc_overflow_without_traceback(self) -> None:
+        cases = (
+            ["--at", "9999-12-31T23:59:59-01:00"],
+            ["--at", "0001-01-01T00:00:00+01:00"],
+            ["--start", "9999-12-31", "--end", "9999-12-31", "--daily-at", "23:59-05:00"],
+        )
+        for args in cases:
+            err = io.StringIO()
+            with self.subTest(args=args), contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as exc:
+                    self._run_cli(["asof", "--store", str(self.store), "--series", "altme.fng", *args])
+                self.assertEqual(exc.exception.code, 2)
+                self.assertEqual(len(err.getvalue().splitlines()), 1)
+                self.assertTrue(err.getvalue().startswith("error: "))
+                self.assertIn("outside the supported UTC date range", err.getvalue())
+
+    def test_verify_reports_manifest_timestamp_outside_utc_range(self) -> None:
+        path = self.store / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["generated_at"] = "9999-12-31T23:00:00-05:00"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        rc, out = self._run_cli(["verify", "--store", str(self.store)])
+        self.assertEqual(rc, 1)
+        self.assertIn("manifest.json invalid generated_at", out)
+
     def test_collect_command_invokes_process_with_config(self) -> None:
         target_store = Path(self.tmp.name) / "cli-collect-store"
         with mock.patch.object(

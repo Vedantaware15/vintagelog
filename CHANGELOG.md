@@ -8,6 +8,8 @@ All notable changes to `vintagelog` will be documented in this file.
 
 Point-in-time fixes. Stores written by earlier versions read as before, except where noted.
 
+- `vintagelog asof` reports timestamps outside the supported UTC date range without a traceback. `vintagelog verify` reports out-of-range manifest timestamps as invalid.
+
 - The Worker now marks oversized sources as failed before saving a run, preserving smaller responses that fit the delivery budget.
 
 - Queries treat receipts as the same state only when value, normalised value, normalised unit, validation and issues all match. A change to `scale` or `unit_norm` in the config now shows in `as_of`, `vintage_as_of` and `daily` from the receipt that carried it, instead of the older normalisation.
