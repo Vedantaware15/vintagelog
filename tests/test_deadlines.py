@@ -83,8 +83,8 @@ unit = "index_0_100"
             return path
 
         cfg = load_config(write("deadline_s = 90"))
-        self.assertEqual(cfg.sources[0].deadline, timedelta(seconds=90))
-        self.assertEqual(load_config(write("")).sources[0].deadline, timedelta(minutes=10))
+        self.assertEqual(cfg.registry["fng"].deadline, timedelta(seconds=90))
+        self.assertEqual(load_config(write("")).registry["fng"].deadline, timedelta(minutes=10))
         for bad in ("deadline_s = 0", "deadline_s = -5", 'deadline_s = "90"', "deadline_s = inf"):
             with self.assertRaises(ValueError, msg=bad):
                 load_config(write(bad))
@@ -182,9 +182,12 @@ class WorkerInvalidKeysTest(unittest.TestCase):
         self._pull({})
         self.assertNotIn("invalid_keys", self.store.status()["worker"])
 
-    def test_a_malformed_list_is_refused(self) -> None:
-        with self.assertRaises(Exception):
-            self._pull({"invalid_keys": "run/x"})
+    def test_a_malformed_list_fails_the_pull(self) -> None:
+        self._pull({"invalid_keys": "run/x"})
+        worker = self.store.status()["worker"]
+        self.assertFalse(worker["last_pull_ok"])
+        self.assertEqual(worker["last_pull_error"], "worker: unexpected reply")
+        self.assertNotIn("invalid_keys", worker)
 
 
 if __name__ == "__main__":

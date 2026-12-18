@@ -5,11 +5,15 @@
 // restrictions) using bounded retries with exponential backoff (403 and 451 are recorded, never
 // retried or worked around; body-read failures after HTTP 200 are retried like transport errors)
 // and stores each raw response with its timestamps and attempt log in the KV namespace bound as
-// VINTAGELOG_KV. It performs no parsing.
+// VINTAGELOG_KV. It performs no parsing. At most FETCH_CONCURRENCY = 6 sources are fetched at
+// once. A Retry-After longer than MAX_WAIT_MS = 60 s ends that source's retries instead of being
+// shortened, and each source stops retrying once SOURCE_DEADLINE_MS = 10 minutes have passed.
+// worker/fetch-policy-vectors.json holds retry cases that the Python fetcher must match too.
 //
 // GET /runs paginates responses by encoded UTF-8 byte budget (MAX_WIRE_BYTES = 8 MiB, shared with
 // the Python client). Any single run exceeding MAX_WIRE_BYTES is reported in `unsupported` with its
-// run_id, and listed keys whose values are not yet readable are reported in `unreadable_runs`.
+// run_id, listed keys whose values are not yet readable are reported in `unreadable_runs`, and
+// keys under run/ that are not run ids are reported in `invalid_keys` (at most 100 per response).
 // Each response lists at most one KV page (up to KV_LIST_LIMIT = 1000 keys) and caps kv.get()
 // reads at MAX_READ_KEYS = 32 per response. Continue with `after=next_cursor` and the optional
 // opaque `continuation` value, including when a page has no readable runs.
@@ -549,7 +553,8 @@ export async function fetchSource(source, userAgent, d) {
       });
       status = typeof resp.status === "number" ? resp.status : null;
       if (resp.type === "opaqueredirect" || (status !== null && status >= 300 && status < 400)) {
-        error = status ? `HTTP ${status} (redirect refused)` : "redirect refused";
+        const reason = status === 304 ? "not modified" : "redirect refused";
+        error = status ? `HTTP ${status} (${reason})` : reason;
         await cancelBodyQuietly(resp);
       } else if (status === 200) {
         const buf = await readBoundedBody(resp, MAX_BYTES);
@@ -631,7 +636,26 @@ async function collect(env, cron, scheduledTime) {
     finished: iso(finished),
     sources,
   };
-  await env.VINTAGELOG_KV.put(`run/${rec.run_id}`, JSON.stringify(rec), { expirationTtl: keepSeconds });
+  // Reserve the full response envelope, including a worst-case escaped KV cursor.
+  // Keep the configured source order in the record, shedding the largest bodies first.
+  const envelope = JSON.stringify({
+    worker: VERSION, now: rec.finished, runs: [], unsupported: [], unreadable_runs: [],
+    next_cursor: rec.run_id, continuation: '"'.repeat(MAX_CONTINUATION_LENGTH), more: false,
+  });
+  const budget = positiveNumber(d.maxWireBytes, MAX_WIRE_BYTES) - utf8Bytes(envelope);
+  let encoded = JSON.stringify(rec);
+  if (utf8Bytes(encoded) > budget) {
+    const candidates = sources.filter(s => s.body_b64).sort((a, b) => b.body_b64.length - a.body_b64.length);
+    for (const source of candidates) {
+      source.body_b64 = null;
+      source.body_sha256 = null;
+      source.bytes = null;
+      source.error = "response too large to deliver";
+      encoded = JSON.stringify(rec);
+      if (utf8Bytes(encoded) <= budget) break;
+    }
+  }
+  await env.VINTAGELOG_KV.put(`run/${rec.run_id}`, encoded, { expirationTtl: keepSeconds });
   return rec;
 }
 

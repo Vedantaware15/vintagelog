@@ -228,6 +228,14 @@ def _series_attributions(
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
+    try:
+        return _check_store(args)
+    except (StoreIntegrityError, OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _check_store(args: argparse.Namespace) -> int:
     cfg = _load_config_or_exit(args.config) if args.config else None
     if not args.store.exists():
         print(f"warning: store directory does not exist: {args.store}", file=sys.stderr)
@@ -262,7 +270,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
 def _cmd_asof(args: argparse.Namespace) -> int:
     try:
         return _query_asof(args)
-    except (StoreIntegrityError, OSError) as exc:
+    except (StoreIntegrityError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

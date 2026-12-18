@@ -333,12 +333,46 @@ def daily(
     if basis not in BASES:
         raise ValueError(f"basis must be one of {BASES}")
     out: list[dict[str, Any]] = []
+    if start > end:
+        return out
+
+    # A chain can change only when a receipt becomes eligible. Under the
+    # assumed basis the original and revision thresholds can differ. Schedule
+    # both and let _effective_chain decide which actually applies.
+    by_event: dict[datetime, list[dict[str, Any]]] = defaultdict(list)
+    changes: list[tuple[datetime, datetime]] = []
+    for row in series_rows:
+        event = parse_utc(str(row["event_time"]))
+        by_event[event].append(row)
+        known = _known_from_dt(row, basis, is_revision=False)
+        changes.append((known, event))
+        if basis == "assumed":
+            revision = max(known, strict_eligible_at(str(row["first_observed_time"])))
+            if revision != known:
+                changes.append((revision, event))
+    changes.sort()
+    cursor = 0
+    latest: datetime | None = None
+    selected: tuple[dict[str, Any], datetime] | None = None
     d = start
     while d <= end:
         t = resolve_local_cutoff(d, decision_time, nonexistent=nonexistent)
-        vintage = _vintage_with_known(series_rows, t, basis)
-        if vintage:
-            r, known_dt = vintage[-1]
+        changed = set()
+        while cursor < len(changes) and changes[cursor][0] <= t:
+            changed.add(changes[cursor][1])
+            cursor += 1
+        # Once visible an event stays visible. Only newer events or changes
+        # to the selected event can affect the last row of the vintage.
+        for event in sorted(changed, reverse=True):
+            if latest is not None and event < latest:
+                break
+            chain = _effective_chain(by_event[event], t, basis)
+            if chain:
+                latest = event
+                selected = chain[-1][:2]
+                break
+        if selected:
+            r, known_dt = selected
             known_str: str | None = _iso(known_dt)
             age_h: float | None = round(
                 (t - parse_utc(str(r["event_time"]))).total_seconds() / 3600,

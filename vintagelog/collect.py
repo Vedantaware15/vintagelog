@@ -631,6 +631,26 @@ def collect_source(
     return entry
 
 
+_StatusHistory = dict[str, dict[str, dict[str, Any]]]
+
+
+def _index_run(history: _StatusHistory, rec: Mapping[str, Any], event_time_fallback: str) -> None:
+    rid = str(rec.get("run_id") or "")
+    actor = _run_actor(rec)
+    rec_at = str(rec.get("finished") or rec.get("started") or event_time_fallback)
+    for src_entry in rec.get("sources") or ():
+        sid = str(src_entry.get("source") or "")
+        if not sid:
+            continue
+        key = rid or f"{rec_at}:{sid}"
+        history.setdefault(sid, {})[key] = _outcome_from_entry(
+            src_entry,
+            run_id=rid,
+            fetched_by=actor,
+            fallback_at=rec_at,
+        )
+
+
 def _merge_outcomes(
     st: dict[str, Any],
     run_outcomes: Mapping[str, dict[str, Any]],
@@ -731,6 +751,7 @@ def update_status(
     run_id: str,
     fetched_by: str,
     run_at: str | None = None,
+    history: _StatusHistory | None = None,
 ) -> dict[str, Any]:
     """Update ``status.json`` from chronologically ordered outcomes (usable vs transport success)."""
     doc = store.status()
@@ -739,28 +760,18 @@ def update_status(
     srcs: dict[str, Any] = doc.setdefault("sources", {})
     event_time_fallback = run_at or iso(now) or ""
 
-    # Read only the run records appended since the last update. status.json keeps the
-    # byte offset reached in each runs/ file, so a long history is not read on every run.
-    # A missing or stale offset reads that file from the start; merging is keyed, so
-    # reading a record twice changes nothing.
+    # Read only the run records appended since the last update. status.json keeps the byte
+    # offset reached in each runs/ file, so a long history is not read on every run. A missing
+    # or stale offset reads that file from the start; merging is keyed, so reading a record
+    # twice changes nothing. A caller that passes ``history`` has read the records already,
+    # so only the offsets move forward.
     runs_read = doc.get("runs_read")
     new_runs, doc["runs_read"] = store.runs_since(runs_read if isinstance(runs_read, dict) else {})
-    runs_by_source: dict[str, dict[str, dict[str, Any]]] = {}
-    for rec in new_runs:
-        rid = str(rec.get("run_id") or "")
-        actor = _run_actor(rec)
-        rec_at = str(rec.get("finished") or rec.get("started") or event_time_fallback)
-        for src_entry in rec.get("sources") or ():
-            sid = str(src_entry.get("source") or "")
-            if not sid:
-                continue
-            key = rid or f"{rec_at}:{sid}"
-            runs_by_source.setdefault(sid, {})[key] = _outcome_from_entry(
-                src_entry,
-                run_id=rid,
-                fetched_by=actor,
-                fallback_at=rec_at,
-            )
+    incremental = history is None
+    if history is None:
+        history = {}
+        for rec in new_runs:
+            _index_run(history, rec, event_time_fallback)
 
     entry_sources: set[str] = set()
     for e in entries:
@@ -780,10 +791,12 @@ def update_status(
         )
         _merge_outcomes(
             st,
-            runs_by_source.get(sid, {}),
+            history.get(sid, {}),
             run_id or f"{new_outcome['at']}:{sid}",
             new_outcome,
         )
+        # Older outcomes cannot re-enter the newest window as more runs arrive.
+        history[sid] = {str(o.get("run_id") or o["at"]): o for o in st["outcomes"]}
         if "coverage" in e:
             st["last_coverage"] = e["coverage"]
         else:
@@ -793,10 +806,9 @@ def update_status(
         else:
             st.pop("last_warnings", None)
 
-
     # Runs that never reached status.json (for example a status file restored from an older
     # copy) still count for sources that already have a status entry.
-    for sid, run_outcomes in runs_by_source.items():
+    for sid, run_outcomes in history.items() if incremental else ():
         if sid not in entry_sources and isinstance(srcs.get(sid), dict):
             _merge_outcomes(srcs[sid], run_outcomes, None, None)
 
@@ -901,6 +913,7 @@ def ingest_worker_run(
     *,
     collector_commit: str | None,
     now: datetime,
+    history: _StatusHistory | None = None,
 ) -> dict[str, Any]:
     """Replay one Worker run into ``store`` through the same parsing and validation pipeline.
 
@@ -948,7 +961,9 @@ def ingest_worker_run(
         record["ignored_sources"] = ignored
     store.append_run(f"{run_id[:4]}-{run_id[4:6]}", record)
     run_at = rec.get("finished") or rec.get("started") or iso(now)
-    update_status(store, registry, entries, now, run_id=run_id, fetched_by="worker", run_at=run_at)
+    update_status(
+        store, registry, entries, now, run_id=run_id, fetched_by="worker", run_at=run_at, history=history
+    )
     return record
 
 
@@ -960,6 +975,7 @@ def _record_unsupported_worker_run(
     collector_commit: str | None,
     worker_version: str | None,
     now: datetime,
+    history: _StatusHistory | None = None,
 ) -> dict[str, Any]:
     rid = str(u["run_id"])
     fallback_dt = landing.parse_run_id_utc(rid)
@@ -1032,7 +1048,10 @@ def _record_unsupported_worker_run(
         record["ignored_sources"] = ignored
     store.append_run(f"{rid[:4]}-{rid[4:6]}", record)
     if entries:
-        update_status(store, registry, entries, now, run_id=rid, fetched_by="worker", run_at=finished_str)
+        update_status(
+            store, registry, entries, now, run_id=rid, fetched_by="worker", run_at=finished_str,
+            history=history,
+        )
     return record
 
 
@@ -1064,12 +1083,18 @@ def pull_worker(
             UserWarning,
             stacklevel=2,
         )
-    seen = {r["run_id"] for r in store.runs() if r.get("trigger") == landing.TRIGGER}
+    seen: set[str] = set()
+    history: _StatusHistory = {}
+    now_dt = now().astimezone(UTC)
+    fallback = iso(now_dt) or ""
+    for rec in store.runs():
+        if rec.get("trigger") == landing.TRIGGER:
+            seen.add(rec["run_id"])
+        _index_run(history, rec, fallback)
     prev_high_water = max(seen) if seen else None
 
     prior_doc = store.status()
     prior_w = prior_doc.get("worker") if isinstance(prior_doc.get("worker"), dict) else {}
-    now_dt = now().astimezone(UTC)
 
     active_pending: list[dict[str, str]] = []
     recorded_gaps: list[dict[str, Any]] = [
@@ -1157,7 +1182,10 @@ def pull_worker(
             if not is_unsupported:
                 if rid not in seen:
                     done.append(
-                        ingest_worker_run(store, registry, item, collector_commit=collector_commit, now=now())
+                        ingest_worker_run(
+                            store, registry, item, collector_commit=collector_commit, now=now(),
+                            history=history,
+                        )
                     )
                     if prev_high_water is not None and rid < prev_high_water:
                         late_runs_recovered += 1
@@ -1171,6 +1199,7 @@ def pull_worker(
                             item,
                             collector_commit=collector_commit,
                             worker_version=version,
+                            history=history,
                             now=now(),
                         )
                     )

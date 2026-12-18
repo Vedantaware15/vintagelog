@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -303,6 +304,28 @@ class VL04RegressionsTest(unittest.TestCase):
 
     # --- Python integration with corrupt_json unsupported run ------------------------------------
 
+    def test_shared_status_history_matches_per_run_updates(self) -> None:
+        spec = _dummy_source()
+        registry = sources.Registry([spec])
+        reference = Store(self.root / "reference")
+        cached = Store(self.root / "cached")
+        history = {}
+        order = list(range(24))
+        random.Random(54).shuffle(order)
+        with mock.patch.object(collect, "_MAX_STORED_OUTCOMES", 7):
+            for n in order:
+                at = collect.iso(T0 + timedelta(minutes=n // 2))
+                rid = f"run-{n:02d}"
+                error = (None, "timeout", "unsupported")[n % 3]
+                entries = [{"source": spec.id, "received_at": at, "error": error}]
+                record = {"run_id": rid, "trigger": landing.TRIGGER, "finished": at, "sources": entries}
+                for store, index in ((reference, None), (cached, history)):
+                    store.append_run("2026-11", record)
+                    collect.update_status(
+                        store, registry, entries, T0, run_id=rid, fetched_by="worker", history=index
+                    )
+                self.assertEqual(reference.status(), cached.status())
+
     def test_python_pull_worker_records_corrupt_json_unsupported_run(self) -> None:
         """pull_worker ingests healthy runs even when an earlier KV entry was corrupt_json."""
         spec = _dummy_source()
@@ -353,16 +376,18 @@ class VL04RegressionsTest(unittest.TestCase):
             }
         ).encode("utf-8")
 
-        done = collect.pull_worker(
-            store,
-            reg,
-            "https://worker.example",
-            worker_allowed_origins=["https://worker.example"],
-            collector_commit="abc",
-            get=lambda u, **_k: http.FetchResult(url=u, status=200, body=payload, received_at=T0),
-            token=lambda: "a.b.c",
-            now=lambda: T0,
-        )
+        with mock.patch.object(Store, "runs", wraps=store.runs) as runs:
+            done = collect.pull_worker(
+                store,
+                reg,
+                "https://worker.example",
+                worker_allowed_origins=["https://worker.example"],
+                collector_commit="abc",
+                get=lambda u, **_k: http.FetchResult(url=u, status=200, body=payload, received_at=T0),
+                token=lambda: "a.b.c",
+                now=lambda: T0,
+            )
+        runs.assert_called_once()
         self.assertEqual(len(done), 2)
         w = store.status()["worker"]
         self.assertFalse(w["last_pull_ok"])

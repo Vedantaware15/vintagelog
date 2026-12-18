@@ -4,7 +4,14 @@ All notable changes to `vintagelog` will be documented in this file.
 
 ## Unreleased
 
+- Worker pulls now read run history once and reuse the latest outcomes across imported runs.
+- Daily queries now sweep receipt eligibility times instead of rebuilding every vintage for every day.
+
 Point-in-time fixes. Stores written by earlier versions read as before, except where noted.
+
+- `vintagelog asof` reports timestamps outside the supported UTC date range without a traceback. `vintagelog verify` reports out-of-range manifest timestamps as invalid.
+
+- The Worker now marks oversized sources as failed before saving a run, preserving smaller responses that fit the delivery budget.
 
 - Queries treat receipts as the same state only when value, normalised value, normalised unit, validation and issues all match. A change to `scale` or `unit_norm` in the config now shows in `as_of`, `vintage_as_of` and `daily` from the receipt that carried it, instead of the older normalisation.
 - Values are compared by JSON type as well as content, so `true`, `1` and `1.0` are different. The collector stores a change between them as a revision, and queries, quality reports and derived revision logs treat it as one.
@@ -16,6 +23,14 @@ Point-in-time fixes. Stores written by earlier versions read as before, except w
 - Two rows with the same `(run_id, source_order)` in one source are now an integrity error on read and a problem in `vintagelog verify`. A collection retry that reuses a run id with a different value for a record is refused instead of counted as unchanged.
 - When hard links are not available, a raw archive that already exists is compared with the new body instead of failing with `FileExistsError`.
 - `manifest.json` entries take size, digest and row count from one read of each file.
+- Direct collection now refuses redirects by default, matching the Worker: a configured source whose URL redirects will fail until its URL is updated to the final destination.
+- `status.json` is updated from the runs appended since the last update (it records the offsets reached in `runs_read`) instead of reading the whole run history on every collection.
+- A `Retry-After` longer than 60 seconds (`fetch(..., max_wait_s=...)`) now ends that source's retries for the run instead of being shortened to 60 seconds and retried early. The Worker does the same.
+- Each source has a deadline across all its pages and retries, 10 minutes by default (`Source(deadline=...)`, TOML `deadline_s`). The Worker applies the same limit per source.
+- The Worker fetches at most six sources at once and sizes `GET /runs` pages without re-encoding the whole page for every record.
+- `GET /runs` lists keys under `run/` that are not run ids in `invalid_keys`, and `pull_worker` keeps them in `status.json` under `worker.invalid_keys`.
+- `pull_worker(..., cursor_overlap=timedelta(0))` warns that a run which becomes visible late in KV can be missed.
+- `worker/fetch-policy-vectors.json` holds retry cases that the Python fetcher and the Worker both run in their tests.
 
 ## 0.1.2 — 2026-12-16
 

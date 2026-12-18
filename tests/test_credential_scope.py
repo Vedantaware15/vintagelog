@@ -118,5 +118,101 @@ class PaginationHeaderTest(unittest.TestCase):
         self.assertEqual(seen[2][1], {})
 
 
+class DisallowedHostTest(unittest.TestCase):
+    def test_private_loopback_and_link_local_literals_are_disallowed(self) -> None:
+        for host in (
+            "localhost",
+            "localhost.",
+            "api.localhost",
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f.1",
+            "0177.0.0.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::",
+            "::1",
+            "::127.0.0.1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "2002:7f00:1::",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            # IDNA-mapped spellings resolve to the literal above them.
+            "127。0。0。1",
+            "127．0．0．1",
+            "127｡0｡0｡1",
+            "１２７.0.0.1",
+            "ｌｏｃａｌｈｏｓｔ",
+            "api。localhost",
+        ):
+            self.assertTrue(http.is_disallowed_host(host), host)
+
+    def test_public_literals_and_dns_names_are_allowed(self) -> None:
+        for host in (
+            "api.example.test",
+            "8.8.8.8",
+            "172.32.0.1",
+            "169.253.0.1",
+            "64:ff9b::808:808",
+            "2606:4700:4700::1111",
+            "münchen.de",
+        ):
+            self.assertFalse(http.is_disallowed_host(host), host)
+
+    def test_fetch_refuses_disallowed_host_before_opening(self) -> None:
+        calls: list[str] = []
+
+        def opener(req: urllib.request.Request, timeout: float) -> Any:
+            calls.append(req.full_url)
+            raise OSError("must not be called")
+
+        for url in (
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1/admin",
+            "https://[fe80::1]/x",
+            "https://127。0。0。1/admin",
+        ):
+            with self.assertRaises(ValueError, msg=url):
+                fetch(url, attempts=1, opener=opener, sleep=lambda _s: None)
+        self.assertEqual(calls, [])
+
+    def test_redirect_to_link_local_host_is_not_requested(self) -> None:
+        req = urllib.request.Request("https://api.example.test/data")
+        handler = http._HttpsOnlyRedirectHandler()
+        for target in (
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1/admin",
+            "https://[fe80::1]/x",
+            "https://localhost./x",
+            "https://127。0。0。1/admin",
+        ):
+            self.assertIsNone(
+                handler.redirect_request(req, None, 302, "Found", {}, target), target
+            )
+
+    def test_plain_fetch_refuses_redirects_by_default(self) -> None:
+        calls: list[str] = []
+
+        def no_redirect(req: urllib.request.Request, timeout: float) -> Any:
+            calls.append(req.full_url)
+            raise OSError("stop")
+
+        with mock.patch.object(http, "_no_redirect_open", no_redirect):
+            res = fetch(
+                "https://api.example.test/data", attempts=1, sleep=lambda _s: None
+            )
+        self.assertEqual(calls, ["https://api.example.test/data"])
+        self.assertFalse(res.ok)
+
+
 if __name__ == "__main__":
     unittest.main()

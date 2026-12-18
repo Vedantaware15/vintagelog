@@ -39,3 +39,7 @@ If you propose adding a reusable parser or example source to `examples/`:
 1. Verify that the provider's official terms permit automated collection and local storage.
 2. Include `terms_url` and `attribution` in the source definition.
 3. Add a synthetic fixture in `tests/fixtures.py` and unit tests verifying parsing, unit normalization, `reference_period` (when applicable), and validation.
+
+## Code of Conduct
+
+Everyone who takes part in this project is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
