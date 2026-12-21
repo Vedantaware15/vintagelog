@@ -30,6 +30,7 @@ Maintainer: [@javadzareei](https://github.com/javadzareei)
   - [#60](https://github.com/javadzareei/vintagelog/pull/60) Read run history once per Worker pull
   - [#62](https://github.com/javadzareei/vintagelog/pull/62) Add optional pandas joins for point-in-time series
   - [#61](https://github.com/javadzareei/vintagelog/pull/61) Allow one-off Worker backfills with --worker-after
+  - [#76](https://github.com/javadzareei/vintagelog/pull/76) Exercise point-in-time cutoffs with out-of-order availability
 - [@AndresBarriosProgramacion26](https://github.com/AndresBarriosProgramacion26)
   - [#39](https://github.com/javadzareei/vintagelog/pull/39) test: compare point-in-time queries with a seeded reference
   - [#68](https://github.com/javadzareei/vintagelog/pull/68) test: cover JSON records parser options
@@ -43,5 +44,6 @@ Maintainer: [@javadzareei](https://github.com/javadzareei)
   - [#40](https://github.com/javadzareei/vintagelog/pull/40) fix(http): refuse private hosts and redirects in direct collection
 - [@Vedantaware15](https://github.com/Vedantaware15)
   - [#57](https://github.com/javadzareei/vintagelog/pull/57) Report out-of-range UTC conversions without a traceback
+  - [#84](https://github.com/javadzareei/vintagelog/pull/84) Add an optional offline Worker deployment smoke test
 - [@Apeksha9389](https://github.com/Apeksha9389)
   - [#18](https://github.com/javadzareei/vintagelog/pull/18) Reject unordered parser output
