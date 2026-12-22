@@ -32,7 +32,9 @@ from vintagelog.store import validate_source_id
 ENTRY_POINT_GROUP = "vintagelog.sources"
 VALID_CADENCES = frozenset({"daily", "monthly", "quarterly", "snapshot"})
 _HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
-_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Capitals only, as is usual. A key typed here by mistake is then refused in most cases, instead of being
+# taken for the name of a missing variable, which stands in the stored error.
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 
 
 def _check_finite_number(value: Any, *, label: str) -> float:
@@ -223,7 +225,7 @@ class Source:
                 # Not shown, because it can be the key itself.
                 raise ValueError(
                     f"Source {self.id!r}: headers_env needs the name of an environment variable for "
-                    f"{name!r} (letters, digits and underscores), not the value"
+                    f"{name!r} (capital letters, digits and underscores), not the value"
                 )
 
     def _header_from_env(self, name: str, variable: str) -> str:

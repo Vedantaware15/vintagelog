@@ -67,9 +67,9 @@ In GitHub, add the key as a repository secret (`Settings -> Secrets and variable
     EXAMPLE_API_KEY: ${{ secrets.EXAMPLE_API_KEY }}
 ```
 
-- The variable holds the whole header value. For `Authorization`, that is `Bearer <key>` including the first word.
+- The table takes the name of the variable (capital letters, digits and underscores), never the key itself: the name of a missing variable stands in the stored error. The variable holds the whole header value. For `Authorization`, that is `Bearer <key>` including the first word.
 - It is read when a request is made. `check`, `asof`, `revisions` and `verify` work without it, and so does storing a Worker run. If it is missing or empty, that source fails with an error that names the variable, and the other sources go on.
-- The value is not written to the store, printed, or sent to another host. A response body is archived unchanged, so check that the provider does not repeat the key in it.
+- The value is not written to the store or printed. It is sent to the host of `url`, and with `--backfill` to the host of `backfill_url`; no redirect or next-page link takes it to another one. A response body is archived unchanged, so check that the provider does not repeat the key in it.
 - Keep keys out of `url`. Request URLs are stored with the data, and only the parameters described above are redacted.
 - The Worker does not read `headers_env`. Give it the header in its own `VINTAGELOG_SOURCES`, and store that variable as an encrypted secret (`npx wrangler secret put VINTAGELOG_SOURCES`) instead of writing it to `wrangler.toml`.
 

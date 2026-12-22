@@ -28,6 +28,7 @@ from vintagelog.sources import HeaderValueError, Registry, RequestSpec, Source, 
 from vintagelog.store import Store
 
 KEY = "s3cr3t-k3y-0123456789"
+PLAIN_KEY = "abcdef0123456789abcdef0123456789"
 VARIABLE = "VINTAGELOG_TEST_API_KEY"
 URL = "https://data.example.test/v1/index"
 T0 = datetime(2026, 11, 6, 0, 10, tzinfo=UTC)
@@ -266,12 +267,15 @@ class ConfigTests(unittest.TestCase):
             ('headers_env = { X-Api-Key = "" }', "needs the name of an environment variable"),
             ("headers_env = { X-Api-Key = 7 }", "needs the name of an environment variable"),
             (f'headers_env = {{ X-Api-Key = "{KEY}" }}', "needs the name of an environment variable"),
+            # Only letters and digits, like the keys of some providers.
+            (f'headers_env = {{ X-Api-Key = "{PLAIN_KEY}" }}', "needs the name of an environment variable"),
         ):
             with self.subTest(lines), self.assertRaises(ValueError) as caught:
                 self.load(lines)
             self.assertIn(problem, str(caught.exception))
             self.assertIn("'demo'", str(caught.exception))
             self.assertNotIn(KEY, str(caught.exception))
+            self.assertNotIn(PLAIN_KEY, str(caught.exception))
 
     def test_a_request_builder_sets_its_own_headers(self) -> None:
         with self.assertRaisesRegex(ValueError, "no effect with a request builder"):
