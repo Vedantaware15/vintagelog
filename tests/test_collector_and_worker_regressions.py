@@ -7,6 +7,7 @@ import contextlib
 import http.client as http_client
 import io
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -622,6 +623,31 @@ unit = "percent"
                 )
             self.assertEqual(rc_ok, 0)
         self.assertEqual(len(partial_fetcher.calls), 4)
+
+        # --allow-partial excuses a failed source, not a failed Worker pull
+        argv = ["collect", "--config", str(cfg_path), "--store", str(self.root), "--allow-partial"]
+        env = {
+            "VINTAGELOG_WORKER_ALLOWED_ORIGINS": WORKER,
+            "VINTAGELOG_OIDC_REQUEST_ORIGINS": "https://runtime.example",
+        }
+        for status, expected_rc in ((503, 1), (200, 0)):
+            worker = FakeWorker([], status=status)
+
+            def get(url: str, worker: FakeWorker = worker, **kwargs: Any) -> FetchResult:
+                return (worker if url.startswith(WORKER) else partial_fetcher)(url, **kwargs)
+
+            with (
+                self.subTest(worker_status=status),
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(landing, "github_oidc_token", return_value="h.p.s"),
+                mock.patch.object(collect, "fetch", side_effect=get),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as err_buf,
+            ):
+                rc = cli.main([*argv, "--worker", WORKER])
+                self.assertEqual(rc, expected_rc, err_buf.getvalue())
+                self.assertEqual("error: worker pull failed:" in err_buf.getvalue(), expected_rc == 1)
+                self.assertEqual(len(worker.urls), 1)
 
     def test_f11_check_fail_on_stale_and_example_workflow(self) -> None:
         """Finding 11: check --fail-on-stale catches never-collected sources; collect.yml commits audit."""

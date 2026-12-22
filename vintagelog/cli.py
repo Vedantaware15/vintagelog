@@ -163,9 +163,7 @@ def _cmd_collect(args: argparse.Namespace) -> int:
                 attempted_usable += 1
             else:
                 failed_sources.append(sid)
-    if failed_sources:
-        if args.allow_partial and attempted_usable > 0:
-            return 0
+    if failed_sources and not (args.allow_partial and attempted_usable > 0):
         print(
             f"error: no usable data collected for source(s): {', '.join(failed_sources)}",
             file=sys.stderr,
@@ -460,7 +458,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_collect.add_argument(
         "--allow-partial",
         action="store_true",
-        help="exit 0 when at least one requested source succeeds and another produces no usable data",
+        help=(
+            "exit 0 when at least one requested source succeeds and another produces no usable data; "
+            "an unrecovered Worker pull failure still exits 1"
+        ),
     )
     p_collect.add_argument(
         "--worker-after",
