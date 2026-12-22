@@ -219,6 +219,48 @@ decision_time,value_norm,event_time,reference_period,known_from,age_h,backfill,b
 2026-11-06T13:00:00.000000Z,45.0,2026-11-05T00:00:00Z,2026-11-05,2026-11-06T08:00:00.500000Z,37.0,False,observed,False
 ```
 
+### Join at decision times with pandas (optional)
+
+Install `pip install "vintagelog[pandas]"`. Given a loaded store and a DataFrame
+with a timezone-aware `date` column, join a single series without looking ahead:
+
+```python
+from vintagelog import load
+from vintagelog.pandas import as_of_join
+
+joined = as_of_join(frame, load.rows(store, series_id), on="date")
+```
+
+Omit `on` for a timezone-aware datetime index. The returned frame adds
+`value_norm` (missing before the first known value) and `is_estimate`.
+The default uses observed availability. Use `basis="assumed"` only for
+historical estimates. Rename existing output columns before joining.
+
+### Read the daily CSV with pandas (optional)
+
+Save the strict-observed CSV to `daily-observed.csv`:
+
+```bash
+vintagelog asof --store examples/quickstart-store --series demo.index \
+  --start 2026-11-04 --end 2026-11-06 --daily-at 13:00 --basis observed \
+  > daily-observed.csv
+```
+
+Then read it with pandas:
+
+```python
+import pandas as pd
+
+df = pd.read_csv("daily-observed.csv", comment="#")
+df["decision_time"] = pd.to_datetime(df["decision_time"], utc=True)
+
+print(df[["decision_time", "value_norm"]])
+```
+
+November 4 remains missing (`NaN`), followed by `42.0` and `45.0` for November 5 and 6. The `comment="#"` argument skips the attribution line when parsing; the original CSV retains it.
+
+Pandas is optional and is not a vintagelog dependency.
+
 Compare with `basis=assumed` (an **estimate for historical analysis only**, explicitly labelled `is_estimate=True`):
 
 ```bash
@@ -294,17 +336,24 @@ print(load.as_of(rows, datetime.now(UTC), basis="observed"))
 
 ## Operational rules and guarantees
 
+- **Manual Worker backfill**. Add `--worker-after 20261105T100000Z-000000-abcdef12` to
+  `vintagelog collect` with a configured Worker to request runs strictly after that ID.
+  Choose an ID before the gap. A later ID cannot shorten the automatic overlap or
+  skip pending runs. Previously imported IDs are skipped. Omit the flag on the next pull.
 - **Worker URL precedence**: `vintagelog collect` resolves the Worker base URL in order: `--worker URL` flag > `VINTAGELOG_WORKER_URL` environment variable > `[worker].url` in TOML config. Passing `--worker ""` disables the Worker for a run. Worker pulls require an explicit Worker origin allowlist and GitHub OIDC token requests require a separate origin allowlist. [Deployment setup](https://github.com/javadzareei/vintagelog/blob/main/docs/DEPLOYMENT.md#connecting-github-actions-to-the-worker)
 - **Edge-versus-Git acquisition clock**: in direct runs, `collected_time`, `first_observed_time`, and `available_time` record when the runner received the HTTP response. In Worker runs, those fields record when the **Cloudflare Worker edge** fetched the upstream response, while `runs/<YYYY-MM>.jsonl` records `processed_at` when GitHub Actions committed the run to `vintagelog-data`. Consumers acting only on Git commits should treat `processed_at` (or the Git commit time) as their Git visibility boundary.
-- **Time zone and precision rules**: receipt instants are stored at microsecond resolution (`.ffffffZ` in Python, `.sss000Z` in the Worker) and compared as parsed UTC instants. Offset ISO-8601 inputs are converted to UTC. Legacy second-only rows without fractional seconds become eligible at the next whole second (`parsed + 1s`) in strict mode. Naive `datetime` objects and naive ISO-8601 strings (including in `json_records` `event_time_format = "iso"` and `published_time_field`) are always rejected; `event_time_format = "date"` explicitly maps `YYYY-MM-DD` dates to `00:00:00Z` UTC. `daily()` combines each calendar date with `decision_time` before resolving `utcoffset()`, preserves `fold` on DST fall-back days (CLI `--fold 0|1` with `--tz`, or `decision_time=time(..., tzinfo=ZoneInfo(...), fold=1)` in Python), and resolves spring-forward gaps via `--nonexistent` (`shift_forward` default, `shift_backward`, or `raise`).
+- **Time zone and precision rules**: receipt instants are stored at microsecond resolution (`.ffffffZ`) and compared as parsed UTC instants; a Worker receipt time, which has millisecond resolution, is stored as the end of its millisecond. Offset ISO-8601 inputs are converted to UTC. Legacy second-only rows without fractional seconds become eligible at the next whole second (`parsed + 1s`) in strict mode. Naive `datetime` objects and naive ISO-8601 strings (including in `json_records` `event_time_format = "iso"` and `published_time_field`) are always rejected; `event_time_format = "date"` explicitly maps `YYYY-MM-DD` dates to `00:00:00Z` UTC. `daily()` combines each calendar date with `decision_time` before resolving `utcoffset()`, preserves `fold` on DST fall-back days (CLI `--fold 0|1` with `--tz`, or `decision_time=time(..., tzinfo=ZoneInfo(...), fold=1)` in Python), and resolves spring-forward gaps via `--nonexistent` (`shift_forward` default, `shift_backward`, or `raise`).
 - **Collection and recovery** — Collection and other store writes require POSIX file locking on Linux or macOS. A collector takes an exclusive advisory lock on the store directory across recovery, collection, and manifest replacement. A competing collector exits with code 2. If rollback fails, its journal and backups stay in `.vintagelog-txn/`. The next writer retries recovery and verifies the restored manifest before removing them.
 - **Committed queries** — `vintagelog asof` and Python's `load.rows()` check the exact bytes they read against the committed manifest. On POSIX they hold a shared lock while querying. A digest mismatch triggers one retry, then an error if it persists. Set the shared-lock wait with `--read-timeout SECONDS` or `Store(..., read_timeout=SECONDS)` (default 60 seconds). Queries can read a committed store on platforms without POSIX locking using manifest checks alone.
 - **Manifest trust** — `vintagelog verify` checks file completeness, sizes, digests, row counts, raw archive digests, receipt references, and derived revisions. For authenticity, use a trusted or signed Git commit as the external trust anchor for the store (`vintagelog-data@<sha>`).
+- **Response size limit** — If an HTTP `200` body exceeds the Python collector's size limit (8 MiB by default), the collector records a failed attempt and discards the body. It does not retry the oversized response, even when attempts remain.
+- **Retry limits** — A `Retry-After` of up to 60 seconds is waited for (`fetch(..., max_wait_s=...)` in Python). A longer one ends that source's retries for the run instead of retrying early. Each source also has a deadline across all its pages and retries, 10 minutes by default; set `deadline_s` on a source in TOML, or `Source(deadline=...)` (`None` turns it off).
+- **Status reads only new runs** — `status.json` records how far each `runs/<YYYY-MM>.jsonl` file has been read (`runs_read`), so updating it reads only the runs appended since. Store size still grows with every raw response kept, because Git keeps each one as a blob.
 - **Provider refusal behavior (`403` / `451`)**: HTTP `403` and `451` responses are terminal refusals — never retried, never worked around, and never bypassed by direct runner fallback in the same run if the Worker received `403` or `451`.
 - **Partial success, Worker failure, and missing stores**: `vintagelog collect` exits `0` only when every requested due/replayed source yields usable observations and any configured Worker pull either succeeds or is fully recovered by direct fallback for all requested sources. If any requested source fails (or yields zero usable observations) or an unrecovered Worker pull fails, `collect` still writes the failure audit and updates `manifest.json` before exiting `1` (pass `--allow-partial` to exit `0` when at least one requested source succeeds; total failure still exits `1`). `vintagelog check --fail-on-stale` treats configured sources that never succeeded as stale. Passing a nonexistent `--store` directory to `vintagelog check` or `vintagelog asof` emits a warning on `stderr` and returns an empty report / `null` (exit `0`), whereas `vintagelog verify` exits `1` (`manifest.json missing`).
 - **Scheduled collection and optional Cloudflare Worker**:
   - `examples/collect.yml` is a GitHub Actions workflow template that scopes `contents: write` and `id-token: write` solely to the collection job, checks `git ls-remote --exit-code` so remote fetch/auth failures never initialize a spurious empty branch, runs `vintagelog collect` + `vintagelog verify`, commits any failure audit before failing the job, and fails immediately on exit code `2` (store integrity error).
-  - `worker/worker.js` is an optional Cloudflare Worker configured exclusively via environment variables (`VINTAGELOG_KV`, `VINTAGELOG_SOURCES`, `VINTAGELOG_ALLOWED_ORIGINS`, `OIDC_REPOSITORY`, `OIDC_REPOSITORY_OWNER_ID`, exact-match `OIDC_WORKFLOW_REFS`, `OIDC_AUDIENCE`, optional `OIDC_REPOSITORY_ID`, optional `OIDC_JOB_WORKFLOW_REFS`, optional `OIDC_MAX_TOKEN_AGE_S`, `KEEP_S` integer `>= 60`, and `JWKS_TTL_S`). The Worker fetches a single URL per source without following pagination links (multi-page sources replay page 1 with `coverage_truncated` warnings). Any job passing the Worker's OIDC checks can read all retained runs in that `VINTAGELOG_KV` namespace; use a dedicated KV namespace per audience.
+  - `worker/worker.js` is an optional Cloudflare Worker configured exclusively via environment variables (`VINTAGELOG_KV`, `VINTAGELOG_SOURCES`, `VINTAGELOG_ALLOWED_ORIGINS`, `OIDC_REPOSITORY`, `OIDC_REPOSITORY_OWNER_ID`, exact-match `OIDC_WORKFLOW_REFS`, `OIDC_AUDIENCE`, optional `OIDC_REPOSITORY_ID`, optional `OIDC_JOB_WORKFLOW_REFS`, optional `OIDC_MAX_TOKEN_AGE_S`, `KEEP_S` integer `>= 60`, and `JWKS_TTL_S`). The Worker fetches a single URL per source without following pagination links (multi-page sources replay page 1 with `coverage_truncated` warnings). Any job passing the Worker's OIDC checks can read all retained runs in that `VINTAGELOG_KV` namespace; use a dedicated KV namespace per audience. KV keeps runs for 90 days by default (`KEEP_S`), so a collector that has not pulled for longer loses the runs that expired. Keys under `run/` that are not run ids are listed in the reply's `invalid_keys` and kept in `status.json` under `worker.invalid_keys`. `pull_worker(..., cursor_overlap=timedelta(0))` warns, because without the overlap window a run that becomes visible late in KV can be missed.
 
 See the step-by-step [Deployment Guide](https://github.com/javadzareei/vintagelog/blob/main/docs/DEPLOYMENT.md) for setting up branches, KV namespaces, cron triggers, and exact OIDC refs from scratch.
 
@@ -319,16 +368,21 @@ See the step-by-step [Deployment Guide](https://github.com/javadzareei/vintagelo
 
 ## Related tools
 
+- [coordledger](https://github.com/javadzareei/coordledger): a fail-closed "may I run this?" gate for AI agents and people sharing one machine.
 - [overfit-audit](https://github.com/javadzareei/overfit-audit): tells you how much of your best backtest is selection luck.
 - [rawseal](https://github.com/javadzareei/rawseal): crash-safe archive for raw event streams.
+- [reprojob](https://github.com/javadzareei/reprojob): runs a job and writes a manifest of what ran, with hashes of its inputs, outputs and environment.
+- [review-ledger](https://github.com/javadzareei/review-ledger): two LLMs review your code, one checks the other's findings, and you read only the disagreements and open questions.
 
 ## Contributing
 
 - **Try the demo, no pull request needed.** If the [offline quickstart](https://github.com/javadzareei/vintagelog#quickstart-offline-synthetic-store) is hard to follow, [open an issue](https://github.com/javadzareei/vintagelog/issues/new/choose) with your OS, Python version, and the first command or explanation that tripped you up. The bundled synthetic store is enough; please don't upload private data or credentials.
-- **Use the output in a notebook.** Start with [issue #7](https://github.com/javadzareei/vintagelog/issues/7): a small pandas recipe that reads the demo's daily CSV, keeps timestamps in UTC, and shows the missing day and the `42 → 45` revision. A docs-only example for one library is a useful first step; no new core dependency is needed.
-- **Improve the tests.** [Issue #9](https://github.com/javadzareei/vintagelog/issues/9) is a good way to get familiar with the regression suite. Rename tests by the behavior they exercise without changing the assertions.
+- [Good first issues nobody has opened a pull request for yet](https://github.com/javadzareei/vintagelog/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22%20-linked%3Apr).
+  Each one names the code to change and how to check the result.
+- [Help wanted](https://github.com/javadzareei/vintagelog/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22help%20wanted%22%20-linked%3Apr): larger tasks. Please comment with your plan before
+  you start.
 
-See [CONTRIBUTING.md](https://github.com/javadzareei/vintagelog/blob/main/CONTRIBUTING.md) for setup and checks, or browse [all open issues](https://github.com/javadzareei/vintagelog/issues).
+Comment on the issue before you start so two people don't work on the same change. See [CONTRIBUTING.md](https://github.com/javadzareei/vintagelog/blob/main/CONTRIBUTING.md) for setup and checks, or browse [all open issues](https://github.com/javadzareei/vintagelog/issues). Every merged pull request is credited to its author in the GitHub release notes.
 
 ## Development disclosure
 

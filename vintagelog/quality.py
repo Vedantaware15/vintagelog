@@ -16,6 +16,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from vintagelog._time import obs_order_key, parse_utc
+from vintagelog._values import same_state, same_value
 from vintagelog.http import iso
 
 if TYPE_CHECKING:
@@ -117,7 +118,8 @@ def report(
     status = status_doc.get("sources", {})
 
     by_series: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in store.observations():
+    required = ("series", "event_time", "first_observed_time", "backfill", "value", "validation")
+    for row in store.observations(required_fields=required):
         by_series[row["series"]].append(row)
 
     series_out: dict[str, Any] = {}
@@ -132,9 +134,9 @@ def report(
             state_first = ordered_ev[0]
             distinct_values: list[Any] = [state_first["value"]]
             for r in ordered_ev[1:]:
-                if r["value"] != state_first["value"] or r.get("validation") != state_first.get("validation"):
+                if not same_state(r, state_first):
                     state_first = r
-                if r["value"] != distinct_values[-1]:
+                if not same_value(r["value"], distinct_values[-1]):
                     distinct_values.append(r["value"])
             current[ev_dt] = state_first
             if len(distinct_values) > 1:
@@ -170,7 +172,7 @@ def report(
                 [
                     (
                         _parse_iso(r["first_observed_time"])
-                        - _parse_iso(r["published_time"] or r["event_time"])
+                        - _parse_iso(r.get("published_time") or r["event_time"])
                     ).total_seconds()
                     for r in forward
                 ]

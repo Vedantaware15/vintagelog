@@ -39,3 +39,21 @@ If you propose adding a reusable parser or example source to `examples/`:
 1. Verify that the provider's official terms permit automated collection and local storage.
 2. Include `terms_url` and `attribution` in the source definition.
 3. Add a synthetic fixture in `tests/fixtures.py` and unit tests verifying parsing, unit normalization, `reference_period` (when applicable), and validation.
+
+## Changelog line
+
+Please do not edit `CHANGELOG.md` in a pull request. Instead, fill in the
+"Changelog line" section of the pull request description with one sentence
+for users, or `none` for tests, CI and docs-only changes. The maintainer adds
+these lines to `CHANGELOG.md` at release time, so pull requests merged on the
+same day never conflict there.
+
+## Recognition
+
+Every merged pull request is credited in [CONTRIBUTORS.md](CONTRIBUTORS.md) and
+in the release notes, and issue reports, reviews and discussion count as
+contributions too. [GOVERNANCE.md](GOVERNANCE.md#recognition) has the details.
+
+## Code of Conduct
+
+Everyone who takes part in this project is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).

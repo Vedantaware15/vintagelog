@@ -72,6 +72,13 @@ def _cmd_collect(args: argparse.Namespace) -> int:
         worker_url = env_worker
     else:
         worker_url = cfg.worker.url
+    if args.worker_after is not None:
+        if not worker_url:
+            _cli_error("--worker-after requires a configured Worker")
+        try:
+            landing.parse_run_id_utc(args.worker_after)
+        except ValueError:
+            _cli_error("--worker-after requires a valid Worker run ID")
     worker_origins = os.environ.get("VINTAGELOG_WORKER_ALLOWED_ORIGINS", "").strip()
     oidc_origins = os.environ.get("VINTAGELOG_OIDC_REQUEST_ORIGINS", "").strip()
     worker_allowed_origins = (
@@ -91,6 +98,7 @@ def _cmd_collect(args: argparse.Namespace) -> int:
             trigger=args.trigger,
             collector_commit=commit,
             worker_url=worker_url or None,
+            worker_after=args.worker_after,
             worker_audience=cfg.worker.audience,
             worker_repository=cfg.worker.repository,
             worker_allowed_origins=worker_allowed_origins,
@@ -228,17 +236,36 @@ def _series_attributions(
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
+    try:
+        return _check_store(args)
+    except (StoreIntegrityError, OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _check_store(args: argparse.Namespace) -> int:
     cfg = _load_config_or_exit(args.config) if args.config else None
     if not args.store.exists():
         print(f"warning: store directory does not exist: {args.store}", file=sys.stderr)
-    store = Store(args.store, dataset=cfg.dataset if cfg else DATASET)
-    rep = quality.report(
-        store,
-        utcnow().astimezone(UTC),
-        registry=cfg.registry if cfg else None,
-        schedule_minutes=cfg.schedule_minutes if cfg else None,
-        default_stale_after_h=cfg.default_stale_after_h if cfg else quality.DEFAULT_STALE_SOURCE_H,
-    )
+    store = Store(args.store, dataset=cfg.dataset if cfg else DATASET, read_timeout=args.read_timeout)
+    now = utcnow().astimezone(UTC)
+    # Read status, observations and runs from one committed manifest, so a collector that
+    # commits mid-report cannot mix two versions of the store.
+    try:
+        rep = store.committed_query(
+            lambda: quality.report(
+                store,
+                now,
+                registry=cfg.registry if cfg else None,
+                schedule_minutes=cfg.schedule_minutes if cfg else None,
+                default_stale_after_h=(
+                    cfg.default_stale_after_h if cfg else quality.DEFAULT_STALE_SOURCE_H
+                ),
+            )
+        )
+    except (StoreIntegrityError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.format == "json":
         sys.stdout.write(json.dumps(rep, sort_keys=True, indent=2, allow_nan=False) + "\n")
     else:
@@ -251,7 +278,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
 def _cmd_asof(args: argparse.Namespace) -> int:
     try:
         return _query_asof(args)
-    except (StoreIntegrityError, OSError) as exc:
+    except (StoreIntegrityError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -435,6 +462,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="exit 0 when at least one requested source succeeds and another produces no usable data",
     )
+    p_collect.add_argument(
+        "--worker-after",
+        metavar="RUN_ID",
+        help="extend the Worker replay window back to this exclusive cursor for one pull",
+    )
     p_collect.set_defaults(func=_cmd_collect)
 
     p_check = sub.add_parser("check", help="render a descriptive data-quality report")
@@ -442,6 +474,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--config", type=Path, help="optional TOML config for cadence/staleness rules")
     p_check.add_argument("--format", choices=("markdown", "json"), default="markdown")
     p_check.add_argument("--fail-on-stale", action="store_true", help="exit 1 if any source is stale")
+    p_check.add_argument(
+        "--read-timeout",
+        type=float,
+        default=60,
+        help="seconds to wait for the shared store lock (default 60)",
+    )
     p_check.set_defaults(func=_cmd_check)
 
     p_asof = sub.add_parser("asof", help="query a series point in time")

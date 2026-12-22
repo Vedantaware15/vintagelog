@@ -13,7 +13,13 @@ from vintagelog.store import Store
 
 @pytest.mark.parametrize(
     ("config_lag", "publication_delay", "assumed_delay"),
-    [("", None, 120), ("", 30, 30), ("assumed_lag_hours = 0", None, 0), ("assumed_lag_hours = 1", 30, 60)],
+    [
+        ("", None, 120),
+        ("", 30, 30),
+        ("", -30, 0),
+        ("assumed_lag_hours = 0", None, 0),
+        ("assumed_lag_hours = 1", 30, 60),
+    ],
 )
 def test_backdating_requires_a_configured_lag_or_publication(
     tmp_path, config_lag, publication_delay, assumed_delay
@@ -70,6 +76,8 @@ field = "value"
     rows = load.rows(Store(root), "test.value")
     assert rows[0]["backfill"]
     assumed = event + timedelta(minutes=assumed_delay)
+    if publication_delay is not None and publication_delay < 0:
+        assert "published_before_event" in rows[0]["issues"]
     assert load.as_of(rows, assumed - timedelta(seconds=1), basis="assumed") is None
     assert load.as_of(rows, assumed, basis="assumed") is not None
     assert load.as_of(rows, received - timedelta(seconds=1), basis="observed") is None

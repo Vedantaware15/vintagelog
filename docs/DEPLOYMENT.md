@@ -16,7 +16,7 @@ If your data repository does not vendor the `vintagelog` Python package itself, 
 
 ```yaml
 - name: Install vintagelog (standard library only, no dependencies)
-  run: python -m pip install --no-deps "vintagelog==0.1.0"
+  run: python -m pip install --no-deps "vintagelog==0.2.0"
 ```
 
 And update the `--config` path in the collection step to match where you placed `vintagelog.toml` (for example `--config vintagelog.toml`).
@@ -39,9 +39,10 @@ Each `[[sources]]` entry defines one upstream endpoint and one or more logical `
 - Required metadata: `id` (safe single-segment path name matching `[A-Za-z0-9_.-]+`, never `.` or `..`), `provider`, `url` (must be `https://` with no embedded credentials), `terms_url`, `attribution`, `parser`, and at least one `[[sources.series]]`.
 - Timing and quality fields:
   - `cadence`: `"daily"`, `"monthly"`, `"quarterly"`, or `"snapshot"`.
-  - `assumed_lag_hours`: optional non-negative lag used **only** as an estimate for backfilled history under `basis="assumed"`. When omitted, only an explicit publication timestamp can make a backfilled row eligible before its receipt. An explicit zero opts into using event time when no publication timestamp is present.
+  - `assumed_lag_hours`: non-negative lag used **only** as an estimate for backfilled history under `basis="assumed"`. Leave it out when you have no evidence for a lag: backfilled rows are then dated from `published_time`, or from the time they were received, never from `event_time`. Set `0` only if values really are public at their `event_time`.
   - `stale_after_hours`: age threshold for flagging a newest live observation with `"stale"` in `issues`.
   - `source_stale_after_hours`: age threshold for `vintagelog check --fail-on-stale`.
+  - `deadline_s`: optional limit in seconds on all pages and retries of one source in one run (default `600`). A page that would start after it is not fetched, and the source is reported as failed.
 - Bounded pagination: set `pagination = "treasury"`, `max_pages`, and `backfill_max_pages` for paginated APIs such as U.S. Treasury Fiscal Data. Note that `worker/worker.js` fetches only a single configured URL per source without following pagination links; Worker replays cap pagination at 1 page (recording `coverage_truncated` warnings if more pages remain), so use direct runner collection or `--backfill` for multi-page history.
 - Custom parsers: use built-in `"altme_fng"` / `"treasury_avg_rates"`, declarative `"json_records"` with `[sources.parser_options]`, a `"my_module:parse_fn"` import path, or a Python entry point in the `"vintagelog.sources"` group.
 
@@ -86,7 +87,7 @@ All Worker configuration is read from environment variables:
 | `OIDC_ISSUER` | Optional | Trusted HTTPS OIDC issuer origin (default: `"https://token.actions.githubusercontent.com"`). |
 | `OIDC_MAX_TOKEN_AGE_S` | Optional | Maximum allowed age of the JWT from `iat`, in seconds (clock-skew leeway is `60` seconds). |
 | `JWKS_TTL_S` | Optional | JWKS cache TTL in seconds, clamped to `[1, 86400]` (default: `3600`). |
-| `KEEP_S` | Optional | KV entry retention TTL in seconds; must be an integer `>= 60` (default: `7776000` = 90 days). |
+| `KEEP_S` | Optional | KV entry retention TTL in seconds; must be an integer `>= 60` (default: `7776000` = 90 days). Pull more often than this, or runs expire before the collector reads them. |
 | `USER_AGENT` | Optional | Custom HTTP `User-Agent` header for upstream fetches. |
 
 ### Connecting GitHub Actions to the Worker
@@ -115,3 +116,20 @@ All Worker configuration is read from environment variables:
   - `2`: existing store failed `verify_manifest()` before collection, failed consistency checks before finalization, was locked by another writer, or CLI arguments/config were invalid; the workflow refuses to commit over a damaged or locked store.
 - **Manifest trust**: `manifest.json` verifies file completeness, byte sizes, SHA-256 digests, JSONL row counts, canonical paths, symlink and leftover `.tmp` refusal, bounded streaming raw gzip body digests, and derived revisions. Authenticate `manifest.json` itself using the external Git commit hash (for example `vintagelog-data@<commit-sha>`).
 - **KV eventual consistency**: The landing client pulls with a bounded 15-minute overlap window (`DEFAULT_CURSOR_OVERLAP`) and tracks temporarily unreadable KV keys in `status.json` (`worker.pending_runs` -> `worker.unreconciled_gaps` after 24 hours). Any key whose list visibility lags further than 15 minutes requires a manual `landing.pull(..., after=...)` backfill.
+
+### Optional local Worker smoke test
+
+From the repository root, with Node.js 24+ and Python 3.11+:
+
+```sh
+npm --prefix worker/smoke ci --ignore-scripts
+npm --prefix worker/smoke test
+```
+
+Set `PYTHON` to your Python executable if it is not available as `python`.
+This test runs a cron event in Miniflare with an in-memory KV namespace and synthetic provider and
+identity responses. It exports the resulting run through `GET /runs` and hands its response to Python's
+`landing.pull()` and `landing.replay()`. The successful response and the `403`/`451` refusals are
+checked without contacting providers, GitHub, or a deployed Worker. The test uses a local entrypoint
+that re-exports the Worker's default handler, so it does not validate the production Wrangler bundle.
+The npm install is optional and separate from the dependency-free Worker unit tests.

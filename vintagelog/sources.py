@@ -133,6 +133,7 @@ class Source:
     max_pages: int = 1
     backfill_max_pages: int | None = None
     next_page: NextPage | None = None
+    deadline: timedelta | None = timedelta(minutes=10)
 
     def __post_init__(self) -> None:
         validate_source_id(self.id)
@@ -161,6 +162,10 @@ class Source:
             or self.backfill_max_pages < 1
         ):
             raise ValueError(f"Source {self.id!r}: backfill_max_pages must be a positive integer")
+        if self.deadline is not None and (
+            not isinstance(self.deadline, timedelta) or self.deadline <= timedelta(0)
+        ):
+            raise ValueError(f"Source {self.id!r}: deadline must be a positive timedelta or None")
 
     def build_request(self, *, backfill: bool = False) -> RequestSpec:
         """Build the HTTPS GET request for this source (live or backfill)."""
@@ -679,12 +684,11 @@ def load_config(path: Path) -> Config:
             src_raw.get("stale_after_hours", 36.0),
             label=f"Source {src_id!r}: stale_after_hours",
         )
+        assumed_lag_raw = src_raw.get("assumed_lag_hours")
         assumed_lag_h = (
-            _check_finite_number(
-                src_raw["assumed_lag_hours"], label=f"Source {src_id!r}: assumed_lag_hours"
-            )
-            if "assumed_lag_hours" in src_raw
-            else None
+            None
+            if assumed_lag_raw is None
+            else _check_finite_number(assumed_lag_raw, label=f"Source {src_id!r}: assumed_lag_hours")
         )
         source_stale_h = _check_finite_number(
             src_raw.get("source_stale_after_hours", default_stale_h),
@@ -699,6 +703,13 @@ def load_config(path: Path) -> Config:
                 raise ValueError(f"Source {src_id!r}: {field_name} must be finite and non-negative")
         max_pages = src_raw.get("max_pages", 1)
         backfill_max_pages = src_raw.get("backfill_max_pages")
+        deadline: timedelta | None = Source.deadline
+        if "deadline_s" in src_raw:
+            deadline_raw = src_raw["deadline_s"]
+            deadline_val = _check_finite_number(deadline_raw, label=f"Source {src_id!r}: deadline_s")
+            if deadline_val <= 0:
+                raise ValueError(f"Source {src_id!r}: deadline_s must be positive")
+            deadline = timedelta(seconds=deadline_val)
         pagination_ref = src_raw.get("pagination")
         next_page: NextPage | None = None
         if pagination_ref is None:
@@ -719,7 +730,7 @@ def load_config(path: Path) -> Config:
             attribution=str(src_raw["attribution"]),
             cadence=str(src_raw.get("cadence", "snapshot")),
             stale_after=timedelta(hours=stale_h),
-            assumed_lag=timedelta(hours=assumed_lag_h) if assumed_lag_h is not None else None,
+            assumed_lag=None if assumed_lag_h is None else timedelta(hours=assumed_lag_h),
             source_stale_after=timedelta(hours=source_stale_h),
             series=series_items,
             parse=parser,
@@ -727,6 +738,7 @@ def load_config(path: Path) -> Config:
             max_pages=max_pages,
             backfill_max_pages=backfill_max_pages,
             next_page=next_page,
+            deadline=deadline,
         )
         registry.register(source)
 

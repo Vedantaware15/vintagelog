@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+from tests.fixtures import Clock, FakeFetcher
 from vintagelog import cli, collect, http, landing, load, quality, sources
 from vintagelog._time import has_subsecond_precision, strict_eligible_at
 from vintagelog.store import Store, StoreIntegrityError, dumps, sha256_bytes
@@ -105,6 +107,26 @@ class VL04RegressionsTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_collector_rejects_unordered_parser_output(self) -> None:
+        """A set result must be reported as an unordered parser result."""
+        for result in (set(), frozenset()):
+            with self.subTest(result=result):
+                parser = mock.Mock(return_value=result)
+                spec = _dummy_source(parse=parser)
+                entry = collect.collect_source(
+                    Store(self.root),
+                    spec,
+                    run_id="20261105T120000Z-000000-11111111",
+                    backfill=False,
+                    fetcher=FakeFetcher(Clock(T0), {spec.url: (200, b"{}")}),
+                    collector_commit=None,
+                )
+                self.assertEqual(
+                    entry["error"], "parse: parser must return observations in order, not a set"
+                )
+                self.assertFalse(entry["usable_ok"])
+
 
     # --- Safe source IDs -------------------------------------------------------------------------
 
@@ -303,6 +325,28 @@ class VL04RegressionsTest(unittest.TestCase):
 
     # --- Python integration with corrupt_json unsupported run ------------------------------------
 
+    def test_shared_status_history_matches_per_run_updates(self) -> None:
+        spec = _dummy_source()
+        registry = sources.Registry([spec])
+        reference = Store(self.root / "reference")
+        cached = Store(self.root / "cached")
+        history = {}
+        order = list(range(24))
+        random.Random(54).shuffle(order)
+        with mock.patch.object(collect, "_MAX_STORED_OUTCOMES", 7):
+            for n in order:
+                at = collect.iso(T0 + timedelta(minutes=n // 2))
+                rid = f"run-{n:02d}"
+                error = (None, "timeout", "unsupported")[n % 3]
+                entries = [{"source": spec.id, "received_at": at, "error": error}]
+                record = {"run_id": rid, "trigger": landing.TRIGGER, "finished": at, "sources": entries}
+                for store, index in ((reference, None), (cached, history)):
+                    store.append_run("2026-11", record)
+                    collect.update_status(
+                        store, registry, entries, T0, run_id=rid, fetched_by="worker", history=index
+                    )
+                self.assertEqual(reference.status(), cached.status())
+
     def test_python_pull_worker_records_corrupt_json_unsupported_run(self) -> None:
         """pull_worker ingests healthy runs even when an earlier KV entry was corrupt_json."""
         spec = _dummy_source()
@@ -353,16 +397,18 @@ class VL04RegressionsTest(unittest.TestCase):
             }
         ).encode("utf-8")
 
-        done = collect.pull_worker(
-            store,
-            reg,
-            "https://worker.example",
-            worker_allowed_origins=["https://worker.example"],
-            collector_commit="abc",
-            get=lambda u, **_k: http.FetchResult(url=u, status=200, body=payload, received_at=T0),
-            token=lambda: "a.b.c",
-            now=lambda: T0,
-        )
+        with mock.patch.object(Store, "runs", wraps=store.runs) as runs:
+            done = collect.pull_worker(
+                store,
+                reg,
+                "https://worker.example",
+                worker_allowed_origins=["https://worker.example"],
+                collector_commit="abc",
+                get=lambda u, **_k: http.FetchResult(url=u, status=200, body=payload, received_at=T0),
+                token=lambda: "a.b.c",
+                now=lambda: T0,
+            )
+        runs.assert_called_once()
         self.assertEqual(len(done), 2)
         w = store.status()["worker"]
         self.assertFalse(w["last_pull_ok"])
@@ -429,8 +475,11 @@ class VL04RegressionsTest(unittest.TestCase):
     # --- Non-canonical manifest keys -------------------------------------------------------------
 
     def test_rejects_non_canonical_manifest_keys(self) -> None:
-        """verify_manifest rejects './status.json' and 'obs//...' duplicate keys."""
-        for bad_key in ("./status.json", "obs//demo_index/2026-11.jsonl", "obs/./demo_index/2026-11.jsonl"):
+        """Reject duplicate manifest paths with redundant or Windows separators."""
+        for bad_key in (
+            "./status.json", "obs//demo_index/2026-11.jsonl", "obs/./demo_index/2026-11.jsonl",
+            r"obs\demo_index\2026-11.jsonl",
+        ):
             qs_copy = Path(self.tmp.name) / f"dup_{abs(hash(bad_key))}"
             shutil.copytree(REPO / "examples/quickstart-store", qs_copy)
             m_path = qs_copy / "manifest.json"
@@ -629,18 +678,43 @@ class VL04RegressionsTest(unittest.TestCase):
                 received_at=datetime(2026, 11, 6, 10, 0, tzinfo=UTC),
             )
 
-        collect.pull_worker(
-            store,
-            reg,
-            "https://worker.example",
-            worker_allowed_origins=["https://worker.example"],
-            collector_commit="abc",
-            get=_fake_get,
-            token=lambda: "a.b.c",
-            now=lambda: datetime(2026, 11, 6, 10, 0, tzinfo=UTC),
-            cursor_overlap=timedelta(0),
-        )
+        with self.assertWarnsRegex(UserWarning, "cursor_overlap=0"):
+            collect.pull_worker(
+                store,
+                reg,
+                "https://worker.example",
+                worker_allowed_origins=["https://worker.example"],
+                collector_commit="abc",
+                get=_fake_get,
+                token=lambda: "a.b.c",
+                now=lambda: datetime(2026, 11, 6, 10, 0, tzinfo=UTC),
+                cursor_overlap=timedelta(0),
+            )
         self.assertEqual(pulled_urls, [f"https://worker.example/runs?after={hw_id}"])
+
+        older = "20261105T100000Z-000000-abcdef12"
+        for requested, expected in ((older, older), ("20261106T100000Z", hw_id)):
+            collect.pull_worker(
+                store,
+                reg,
+                "https://worker.example",
+                worker_allowed_origins=["https://worker.example"],
+                collector_commit="abc",
+                get=_fake_get,
+                token=lambda: "a.b.c",
+                now=lambda: datetime(2026, 11, 6, 10, 0, tzinfo=UTC),
+                cursor_overlap=timedelta(0),
+                worker_after=requested,
+            )
+            self.assertEqual(pulled_urls[-1], f"https://worker.example/runs?after={expected}")
+            self.assertEqual(store.status()["worker"]["last_run_id"], hw_id)
+
+    def test_worker_after_rejects_disabled_worker_and_invalid_dates(self) -> None:
+        args = ["collect", "--config", str(REPO / "examples/quickstart.toml"), "--store", str(self.root)]
+        for url, cursor in (("", "20261106T080000Z"), ("https://worker.example", "20260230T080000Z")):
+            rc, _, err = _run_cli_capture([*args, "--worker", url, "--worker-after", cursor])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("--worker-after", err)
 
     # --- CLI collect exits non-zero when Worker pull fails without direct recovery ---------------
 

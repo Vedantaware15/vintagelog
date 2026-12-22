@@ -5,11 +5,15 @@
 // restrictions) using bounded retries with exponential backoff (403 and 451 are recorded, never
 // retried or worked around; body-read failures after HTTP 200 are retried like transport errors)
 // and stores each raw response with its timestamps and attempt log in the KV namespace bound as
-// VINTAGELOG_KV. It performs no parsing.
+// VINTAGELOG_KV. It performs no parsing. At most FETCH_CONCURRENCY = 6 sources are fetched at
+// once. A Retry-After longer than MAX_WAIT_MS = 60 s ends that source's retries instead of being
+// shortened, and each source stops retrying once SOURCE_DEADLINE_MS = 10 minutes have passed.
+// worker/fetch-policy-vectors.json holds retry cases that the Python fetcher must match too.
 //
 // GET /runs paginates responses by encoded UTF-8 byte budget (MAX_WIRE_BYTES = 8 MiB, shared with
 // the Python client). Any single run exceeding MAX_WIRE_BYTES is reported in `unsupported` with its
-// run_id, and listed keys whose values are not yet readable are reported in `unreadable_runs`.
+// run_id, listed keys whose values are not yet readable are reported in `unreadable_runs`, and
+// keys under run/ that are not run ids are reported in `invalid_keys` (at most 100 per response).
 // Each response lists at most one KV page (up to KV_LIST_LIMIT = 1000 keys) and caps kv.get()
 // reads at MAX_READ_KEYS = 32 per response. Continue with `after=next_cursor` and the optional
 // opaque `continuation` value, including when a page has no readable runs.
@@ -42,7 +46,7 @@
 //
 // Tests: node --test worker/worker.test.mjs
 
-export const PACKAGE_VERSION = "0.1.2";
+export const PACKAGE_VERSION = "0.2.0";
 export const VERSION = `vintagelog-worker-${PACKAGE_VERSION}`;
 export const DEFAULT_USER_AGENT = `vintagelog-worker/${PACKAGE_VERSION} (point-in-time data collector; Cloudflare Worker)`;
 const DEFAULT_OIDC_ISSUER = "https://token.actions.githubusercontent.com";
@@ -58,6 +62,12 @@ const ATTEMPTS = 5;
 const BASE_DELAY_MS = 3000;
 const MAX_WAIT_MS = 60000;
 const TIMEOUT_MS = 20000;
+// One source's attempts and waits together; matches the Python collector's default deadline.
+const SOURCE_DEADLINE_MS = 600000;
+// Workers allow six simultaneous outgoing connections per invocation.
+const FETCH_CONCURRENCY = 6;
+// KV key names under run/ that are not run ids are reported, at most this many per response.
+const MAX_INVALID_KEYS = 100;
 const JWKS_TIMEOUT_MS = 10000;
 const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_WIRE_BYTES = 8 * 1024 * 1024;
@@ -98,7 +108,8 @@ const RUN_ID_RE = /^\d{8}T\d{6}Z(?:-(?:\d{6}-)?[0-9a-f]{4,32})?$/;
 const SOURCE_ID_RE = /^[A-Za-z0-9_.-]+$/;
 const MIN_KEEP_S = 60;
 
-const iso = (d) => d.toISOString().replace(/\.(\d{3})Z$/, ".$1000Z");
+// Date counts whole milliseconds; report that precision rather than padding it to microseconds.
+const iso = (d) => d.toISOString();
 const isoSeconds = (d) => d.toISOString().replace(/\.\d{3}Z$/, "Z");
 
 function utf8Bytes(str) {
@@ -503,7 +514,7 @@ async function readBoundedBody(resp, maxBytes) {
   return buf;
 }
 
-async function fetchSource(source, userAgent, d) {
+export async function fetchSource(source, userAgent, d) {
   const { id, url, headers } = source;
   const out = {
     source: id,
@@ -519,7 +530,16 @@ async function fetchSource(source, userAgent, d) {
     body_b64: null,
   };
   let waited = 0;
+  const maxWaitMs = positiveNumber(d.maxWaitMs, MAX_WAIT_MS);
+  const deadlineMs = positiveNumber(d.sourceDeadlineMs, SOURCE_DEADLINE_MS);
+  const startedMs = d.now().getTime();
+  const timeLeft = () => deadlineMs - (d.now().getTime() - startedMs);
   for (let i = 0; i < ATTEMPTS; i++) {
+    if (timeLeft() <= 0) {
+      out.error = `${out.error}; deadline of ${deadlineMs / 1000}s reached`;
+      break;
+    }
+    const attemptTimeoutMs = Math.min(TIMEOUT_MS, timeLeft());
     const at = iso(d.now());
     let status = null;
     let error = null;
@@ -529,11 +549,12 @@ async function fetchSource(source, userAgent, d) {
       const resp = await d.fetch(url, {
         headers: mergeHeaders({ "User-Agent": userAgent, Accept: "application/json" }, headers),
         redirect: "manual",
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        signal: AbortSignal.timeout(attemptTimeoutMs),
       });
       status = typeof resp.status === "number" ? resp.status : null;
       if (resp.type === "opaqueredirect" || (status !== null && status >= 300 && status < 400)) {
-        error = status ? `HTTP ${status} (redirect refused)` : "redirect refused";
+        const reason = status === 304 ? "not modified" : "redirect refused";
+        error = status ? `HTTP ${status} (${reason})` : reason;
         await cancelBodyQuietly(resp);
       } else if (status === 200) {
         const buf = await readBoundedBody(resp, MAX_BYTES);
@@ -563,11 +584,33 @@ async function fetchSource(source, userAgent, d) {
     const terminalRefusal = TERMINAL_REFUSAL_STATUS.has(status) || (status !== null && status >= 300 && status < 400);
     const retryable = !terminalRefusal && (transportError || status === null || RETRY_STATUS.has(status));
     if (!retryable || i === ATTEMPTS - 1) break;
-    const delay = Math.min(retryAfter ?? BASE_DELAY_MS * 2 ** i + d.random() * 1000, MAX_WAIT_MS);
+    if (retryAfter !== null && retryAfter > maxWaitMs) {
+      // Respect a long Retry-After by not retrying, rather than by retrying early.
+      out.error = `${error}; Retry-After ${retryAfter / 1000}s exceeds the ${maxWaitMs / 1000}s wait limit`;
+      break;
+    }
+    const delay = Math.min(retryAfter ?? BASE_DELAY_MS * 2 ** i + d.random() * 1000, maxWaitMs);
+    if (delay >= timeLeft()) {
+      out.error = `${error}; deadline of ${deadlineMs / 1000}s reached`;
+      break;
+    }
     await d.sleep(delay);
     waited = delay;
   }
   return out;
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const lane = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+  return results;
 }
 
 async function collect(env, cron, scheduledTime) {
@@ -580,7 +623,8 @@ async function collect(env, cron, scheduledTime) {
   const keepSeconds = parseKeepSeconds(env.KEEP_S);
   const d = deps(env);
   const started = d.now();
-  const sources = await Promise.all(sourceList.map((src) => fetchSource(src, userAgent, d)));
+  const concurrency = Math.floor(positiveNumber(d.fetchConcurrency, FETCH_CONCURRENCY));
+  const sources = await mapWithConcurrency(sourceList, concurrency, (src) => fetchSource(src, userAgent, d));
   const finished = d.now();
   const rec = {
     schema: 2,
@@ -592,7 +636,26 @@ async function collect(env, cron, scheduledTime) {
     finished: iso(finished),
     sources,
   };
-  await env.VINTAGELOG_KV.put(`run/${rec.run_id}`, JSON.stringify(rec), { expirationTtl: keepSeconds });
+  // Reserve the full response envelope, including a worst-case escaped KV cursor.
+  // Keep the configured source order in the record, shedding the largest bodies first.
+  const envelope = JSON.stringify({
+    worker: VERSION, now: rec.finished, runs: [], unsupported: [], unreadable_runs: [],
+    next_cursor: rec.run_id, continuation: '"'.repeat(MAX_CONTINUATION_LENGTH), more: false,
+  });
+  const budget = positiveNumber(d.maxWireBytes, MAX_WIRE_BYTES) - utf8Bytes(envelope);
+  let encoded = JSON.stringify(rec);
+  if (utf8Bytes(encoded) > budget) {
+    const candidates = sources.filter(s => s.body_b64).sort((a, b) => b.body_b64.length - a.body_b64.length);
+    for (const source of candidates) {
+      source.body_b64 = null;
+      source.body_sha256 = null;
+      source.bytes = null;
+      source.error = "response too large to deliver";
+      encoded = JSON.stringify(rec);
+      if (utf8Bytes(encoded) <= budget) break;
+    }
+  }
+  await env.VINTAGELOG_KV.put(`run/${rec.run_id}`, encoded, { expirationTtl: keepSeconds });
   return rec;
 }
 
@@ -856,6 +919,7 @@ async function serve(request, env) {
   const runs = [];
   const unsupported = [];
   const unreadableRuns = [];
+  const invalidKeys = [];
   let nextCursor = after || null;
   let hitLimit = false;
   let compact = false;
@@ -874,15 +938,60 @@ async function serve(request, env) {
       runs,
       unsupported,
       unreadable_runs: compact && unreadableRuns.length === 0 ? undefined : unreadableRuns,
+      invalid_keys: invalidKeys.length === 0 ? undefined : invalidKeys,
       next_cursor: cursor,
       continuation: token,
       more,
     });
-  const fits = (id) => utf8Bytes(encode(id, longestCursor, false)) <= maxWireBytes;
+  // Keep the encoded size of every array item, so checking whether the body still fits costs
+  // the size of the new item rather than re-encoding the whole body (which made a page of
+  // large runs quadratic).
+  const itemBytes = new Map([[runs, []], [unsupported, []], [unreadableRuns, []]]);
+  const totalBytes = new Map([[runs, 0], [unsupported, 0], [unreadableRuns, 0]]);
+  const put = (list, item) => {
+    const n = utf8Bytes(JSON.stringify(item));
+    list.push(item);
+    itemBytes.get(list).push(n);
+    totalBytes.set(list, totalBytes.get(list) + n);
+  };
+  const take = (list) => {
+    list.pop();
+    totalBytes.set(list, totalBytes.get(list) - itemBytes.get(list).pop());
+  };
+  const contentBytes = (list) => totalBytes.get(list) + Math.max(0, list.length - 1);
+  const bodyBytes = (cursor, token, more) => {
+    const showUnreadable = !(compact && unreadableRuns.length === 0);
+    const skeleton = JSON.stringify({
+      worker: VERSION,
+      now: compact ? undefined : nowStr,
+      runs: [],
+      unsupported: [],
+      unreadable_runs: showUnreadable ? [] : undefined,
+      invalid_keys: invalidKeys.length === 0 ? undefined : invalidKeys,
+      next_cursor: cursor,
+      continuation: token,
+      more,
+    });
+    return (
+      utf8Bytes(skeleton) +
+      contentBytes(runs) +
+      contentBytes(unsupported) +
+      (showUnreadable ? contentBytes(unreadableRuns) : 0)
+    );
+  };
+  const fits = (id) => bodyBytes(id, longestCursor, false) <= maxWireBytes;
 
   for (const { name } of page.keys) {
     const id = name.slice(4);
-    if (!RUN_ID_RE.test(id) || id <= after) continue;
+    if (!RUN_ID_RE.test(id)) {
+      // Never pulled, so report it once per response for the operator to remove.
+      if (invalidKeys.length < MAX_INVALID_KEYS) {
+        invalidKeys.push(name);
+        if (!fits(nextCursor)) invalidKeys.pop();
+      }
+      continue;
+    }
+    if (id <= after) continue;
     if (reads >= MAX_READ_KEYS) {
       hitLimit = true;
       break;
@@ -897,9 +1006,9 @@ async function serve(request, env) {
       value = null;
     }
     if (value === null) {
-      unreadableRuns.push(id);
+      put(unreadableRuns, id);
       if (!fits(id)) {
-        unreadableRuns.pop();
+        take(unreadableRuns);
         hitLimit = true;
         break;
       }
@@ -925,13 +1034,13 @@ async function serve(request, env) {
         sources: [],
       };
     } else {
-      runs.push(record);
-      const encodedBytes = utf8Bytes(encode(id, longestCursor, false));
+      put(runs, record);
+      const encodedBytes = bodyBytes(id, longestCursor, false);
       if (encodedBytes <= maxWireBytes) {
         nextCursor = id;
         continue;
       }
-      runs.pop();
+      take(runs);
       if (nextCursor !== (after || null)) {
         hitLimit = true;
         break;
@@ -949,14 +1058,15 @@ async function serve(request, env) {
       };
     }
 
-    unsupported.push(descriptor);
+    put(unsupported, descriptor);
     const wasCompact = compact;
     if (!fits(id)) {
-      unsupported[unsupported.length - 1] = { run_id: id, reason: descriptor.reason };
+      take(unsupported);
+      put(unsupported, { run_id: id, reason: descriptor.reason });
       if (!fits(id)) compact = true;
     }
     if (!fits(id)) {
-      unsupported.pop();
+      take(unsupported);
       compact = wasCompact;
       hitLimit = true;
       break;

@@ -52,6 +52,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from vintagelog import DATASET, SCHEMA_VERSION
 from vintagelog._time import iso_event, obs_order_key, parse_utc
+from vintagelog._values import same_value
 
 ObsKey = tuple[str, str]  # (series, canonical event_time)
 SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2, 3})
@@ -134,6 +135,116 @@ def _parse_jsonl(lines: Iterator[str], path: Path) -> Iterator[dict[str, Any]]:
 def _count_jsonl_rows(path: Path) -> int:
     with path.open("rb") as f:
         return sum(1 for line in f if line.strip())
+
+
+def _is_legacy_run_row(row: Mapping[str, Any]) -> bool:
+    """Return whether ``row`` is a schema-1 row without ``source_order``.
+
+    Every row of such a run shares the key ``(run_id, 0)``, so the key does not identify one row.
+    """
+    return "source_order" not in row and _is_int(row.get("schema")) and row["schema"] == 1
+
+
+def _reject_duplicate_key(
+    seen: dict[tuple[str, int], bool],
+    key: tuple[str, int],
+    run_id: Any,
+    path: Path,
+    root: Path,
+    *,
+    legacy: bool = False,
+) -> bool:
+    """Raise when a source stores two rows with the same ``(run_id, source_order)``.
+
+    Rows written before run ids existed (``run_id`` missing) are not checked. Rows of one legacy
+    schema-1 run (``legacy``) may share a key; return ``True`` for every such row after the first,
+    so callers can drop the key from their receipt-base index.
+    """
+    if not isinstance(run_id, str):
+        return False
+    if key in seen:
+        if legacy and seen[key]:
+            return True
+        rel = path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
+        raise StoreIntegrityError(
+            f"duplicate run_id/source_order {key[0]}/{key[1]} in {rel}; "
+            "each collected record must have its own (run_id, source_order)"
+        )
+    seen[key] = legacy
+    return False
+
+
+def _scan_file_entry(path: Path, *, count_rows: bool) -> dict[str, Any]:
+    """Return the manifest entry for ``path`` from a single read of its bytes."""
+    h = hashlib.sha256()
+    size = 0
+    rows = 0
+    line_has_content = False
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+            size += len(chunk)
+            if not count_rows:
+                continue
+            *complete, tail = chunk.split(b"\n")
+            for piece in complete:
+                if line_has_content or piece.strip():
+                    rows += 1
+                line_has_content = False
+            line_has_content = line_has_content or bool(tail.strip())
+    entry: dict[str, Any] = {"bytes": size, "sha256": h.hexdigest()}
+    if count_rows:
+        entry["rows"] = rows + (1 if line_has_content else 0)
+    return entry
+
+
+_UNSUPPORTED_DIR_FSYNC = frozenset(
+    code
+    for code in (
+        getattr(errno, "EINVAL", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if code is not None
+)
+
+
+def _fsync_dir(path: Path) -> None:
+    """Flush a directory entry change (create, rename, unlink) to disk where the OS allows it."""
+    o_directory = getattr(os, "O_DIRECTORY", None)
+    if o_directory is None:  # pragma: no cover - Windows cannot open a directory for fsync
+        return
+    fd = os.open(path, os.O_RDONLY | o_directory)
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        # Some filesystems (for example certain network mounts) do not sync directories.
+        if exc.errno not in _UNSUPPORTED_DIR_FSYNC:
+            raise
+    finally:
+        os.close(fd)
+
+
+def _write_file_durable(path: Path, data: bytes) -> None:
+    """Create ``path`` exclusively, write ``data`` and flush it to disk before returning."""
+    with path.open("xb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _mkdirs_durable(path: Path) -> None:
+    """Create ``path`` and any missing parents, flushing each new directory entry."""
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    path.mkdir(parents=True, exist_ok=True)
+    for created in reversed(missing):
+        _fsync_dir(created.parent)
 
 
 def _is_safe_manifest_key(root_resolved: Path, rel: str) -> bool:
@@ -482,14 +593,25 @@ class Store:
         return self.root / _TXN_DIR
 
     def _write_bytes_atomic(self, path: Path, data: bytes) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # The new file's bytes reach the disk before the rename, and the rename before this
+        # returns, so the journal, each store file and manifest.json land in the order written.
+        _mkdirs_durable(path.parent)
         tmp = path.parent / f".{path.name}.{secrets.token_hex(4)}.tmp"
         try:
-            tmp.write_bytes(data)
+            _write_file_durable(tmp, data)
             os.replace(tmp, path)
+            _fsync_dir(path.parent)
         finally:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
+
+    def _remove_tree_durable(self, path: Path) -> None:
+        shutil.rmtree(path)
+        _fsync_dir(path.parent)
+
+    def _unlink_durable(self, path: Path) -> None:
+        path.unlink(missing_ok=True)
+        _fsync_dir(path.parent)
 
     def _write_txn_journal(self, *, state: str = "in_progress") -> None:
         doc = {
@@ -538,7 +660,7 @@ class Store:
             target = self.root / rel
             if not info["existed"]:
                 with suppress(NotADirectoryError):
-                    target.unlink(missing_ok=True)
+                    self._unlink_durable(target)
                 self._prune_empty_parents(target)
                 continue
             bak_name = info.get("backup")
@@ -571,7 +693,7 @@ class Store:
         self._txn_had_manifest = manifest_path.is_file()
         self._txn_pre_manifest_sha = sha256_file(manifest_path) if self._txn_had_manifest else None
         self._txn_manifest_written = False
-        (txn_dir / _TXN_BACKUPS).mkdir(parents=True, exist_ok=True)
+        _mkdirs_durable(txn_dir / _TXN_BACKUPS)
         self._write_txn_journal()
 
     def _record_for_txn(self, rel: str) -> None:
@@ -611,7 +733,7 @@ class Store:
                 raise StoreIntegrityError("rollback left a manifest where none existed before")
         except (OSError, StoreIntegrityError) as exc:
             raise StoreIntegrityError(f"rollback failed; retained journal {journal_path}: {exc}") from exc
-        shutil.rmtree(txn_dir)
+        self._remove_tree_durable(txn_dir)
 
     def _rollback_active_txn(self) -> None:
         txn_dir = self._txn_dir()
@@ -626,7 +748,7 @@ class Store:
     def _commit_active_txn(self) -> None:
         txn_dir = self._txn_dir()
         if txn_dir.exists():
-            shutil.rmtree(txn_dir)
+            self._remove_tree_durable(txn_dir)
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -694,7 +816,7 @@ class Store:
                     raise StoreIntegrityError("corrupt store with incomplete transaction journal", problems)
             elif self._has_non_txn_store_files():
                 raise StoreIntegrityError("incomplete transaction without journal.json over modified store")
-            shutil.rmtree(txn_dir)
+            self._remove_tree_durable(txn_dir)
             self._cleanup_txn_tmp_files()
             return True
 
@@ -729,7 +851,7 @@ class Store:
                             "manifest.json modified during interrupted transaction but verification failed",
                             problems,
                         )
-                    shutil.rmtree(txn_dir)
+                    self._remove_tree_durable(txn_dir)
                     self._cleanup_txn_tmp_files()
                     return True
             elif had_manifest:
@@ -809,13 +931,17 @@ class Store:
         """Return ``(obs_by_key, receipt_to_base_key)`` indexed by ``(run_id, source_order)``."""
         validate_source_id(source)
         obs_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+        seen: dict[tuple[str, int], bool] = {}
         for f in self.obs_files(source):
             for row in read_jsonl(f):
                 rid = row.get("run_id")
                 if rid is not None and not isinstance(rid, str):
                     raise ValueError(f"invalid run_id: {rid!r}")
                 key = (rid or "", self._row_int_field(row, "source_order", 0))
-                obs_by_key[key] = row
+                if _reject_duplicate_key(seen, key, rid, f, self.root, legacy=_is_legacy_run_row(row)):
+                    obs_by_key.pop(key, None)
+                else:
+                    obs_by_key[key] = row
         receipt_to_base: dict[tuple[str, int], tuple[str, int]] = {}
         for rf in self.receipt_files(source):
             for rec in read_jsonl(rf):
@@ -823,6 +949,7 @@ class Store:
                     self._row_str_field(rec, "run_id"),
                     self._row_int_field(rec, "source_order", 0),
                 )
+                _reject_duplicate_key(seen, r_key, r_key[0], rf, self.root)
                 b_key = (
                     self._row_str_field(rec, "base_run_id"),
                     self._row_int_field(rec, "base_source_order", 0),
@@ -835,22 +962,35 @@ class Store:
         source: str | None = None,
         *,
         include_receipts: bool = True,
+        required_fields: Sequence[str] = (),
     ) -> Iterator[dict[str, Any]]:
-        """Yield all observation records (including materialized confirmation receipts by default)."""
+        """Yield observations, checking requested fields before materializing receipts."""
         for src_id in self._source_ids_with_obs(source):
             obs_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+            seen: dict[tuple[str, int], bool] = {}
             for f in self.obs_files(src_id):
                 for row in self._query_jsonl(f):
+                    for field in required_fields:
+                        if field not in row:
+                            raise ValueError(f"{f}: missing observation field {field!r}")
                     rid = row.get("run_id")
                     if rid is not None and not isinstance(rid, str):
                         raise ValueError(f"invalid run_id: {rid!r}")
                     key = (rid or "", self._row_int_field(row, "source_order", 0))
-                    obs_by_key[key] = row
+                    if _reject_duplicate_key(seen, key, rid, f, self.root, legacy=_is_legacy_run_row(row)):
+                        obs_by_key.pop(key, None)
+                    else:
+                        obs_by_key[key] = row
                     yield row
             if include_receipts:
                 for rf in self.receipt_files(src_id):
                     rel = rf.relative_to(self.root).as_posix()
                     for rec in self._query_jsonl(rf):
+                        r_key = (
+                            self._row_str_field(rec, "run_id"),
+                            self._row_int_field(rec, "source_order", 0),
+                        )
+                        _reject_duplicate_key(seen, r_key, r_key[0], rf, self.root)
                         b_key = (
                             self._row_str_field(rec, "base_run_id"),
                             self._row_int_field(rec, "base_source_order", 0),
@@ -908,18 +1048,69 @@ class Store:
                 if prev is None:
                     prev = row
                     continue
-                if row["value"] == prev["value"]:
+                if same_value(row["value"], prev["value"]):
                     continue
                 revs.append(_revision_record(prev, row))
                 prev = row
         return revs
 
     def runs(self) -> Iterator[dict[str, Any]]:
-        """Yield all run records in chronological file order."""
+        """Yield all run records in chronological file order.
+
+        Inside ``committed_query`` the run logs are the ones listed in the committed manifest,
+        checked against their digests.
+        """
+        files = getattr(self._local, "manifest_files", None)
+        if files is not None:
+            paths = sorted(
+                self.root / rel
+                for rel in files
+                if len(PurePosixPath(rel).parts) == 2
+                and PurePosixPath(rel).parts[0] == "runs"
+                and rel.endswith(".jsonl")
+            )
+            for f in paths:
+                yield from self._query_jsonl(f)
+            return
         base = self.root / "runs"
         if base.is_dir():
             for f in sorted(base.glob("*.jsonl")):
                 yield from read_jsonl(f)
+
+    def runs_since(
+        self, offsets: Mapping[str, Any]
+    ) -> tuple[list[dict[str, Any]], dict[str, int]]:
+        """Return run records appended after ``offsets`` and the new offsets.
+
+        ``offsets`` maps a ``runs/`` file name to the number of bytes already read from it.
+        A file is read again from the start when its offset is not a whole number, lies past
+        the end of the file, or does not fall just after a newline. Only complete lines are
+        read, so the returned offsets always end on a record boundary.
+        """
+        base = self.root / "runs"
+        records: list[dict[str, Any]] = []
+        new_offsets: dict[str, int] = {}
+        if not base.is_dir():
+            return records, new_offsets
+        for f in sorted(base.glob("*.jsonl")):
+            start = offsets.get(f.name, 0)
+            if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+                start = 0
+            with f.open("rb") as fh:
+                size = os.fstat(fh.fileno()).st_size
+                if start > size:
+                    start = 0
+                elif start > 0:
+                    fh.seek(start - 1)
+                    if fh.read(1) != b"\n":
+                        start = 0
+                fh.seek(start)
+                data = fh.read()
+            end = data.rfind(b"\n") + 1
+            text = data[:end].decode("utf-8")
+            records.extend(_parse_jsonl(iter(text.splitlines()), f))
+            new_offsets[f.name] = start + end
+        return records, new_offsets
 
     def status(self) -> dict[str, Any]:
         """Return the parsed ``status.json`` document, or an empty skeleton if absent."""
@@ -955,7 +1146,6 @@ class Store:
         self._validate_rel_target(rel)
         self._record_for_txn(rel)
         p = self.root / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
         orig = p.read_bytes() if p.exists() else b""
         prefix = orig + (b"\n" if orig and not orig.endswith(b"\n") else b"")
         added = "".join(dumps(r) + "\n" for r in rows).encode("utf-8")
@@ -982,7 +1172,7 @@ class Store:
         p = self.root / rel
         if _has_symlink_component(self.root, rel):
             raise StoreIntegrityError(f"symlink not allowed for raw archive {rel}")
-        p.parent.mkdir(parents=True, exist_ok=True)
+        _mkdirs_durable(p.parent)
         if p.exists():
             try:
                 matched = _gzip_matches_bytes(p, body)
@@ -997,24 +1187,33 @@ class Store:
         self._record_for_txn(rel)
         gz_bytes = _deterministic_gzip(body)
         tmp = p.parent / f".{p.name}.{secrets.token_hex(4)}.tmp"
+
+        def check_existing() -> None:
+            try:
+                matched = _gzip_matches_bytes(p, body)
+            except (OSError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
+                raise StoreIntegrityError(f"corrupt existing raw archive {rel}: {exc}") from exc
+            if not matched:
+                raise StoreIntegrityError(
+                    f"existing raw archive {rel} does not match expected digest {digest}"
+                ) from None
+
         try:
-            tmp.write_bytes(gz_bytes)
+            _write_file_durable(tmp, gz_bytes)
             try:
                 os.link(tmp, p)
             except FileExistsError:
-                try:
-                    matched = _gzip_matches_bytes(p, body)
-                except (OSError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
-                    raise StoreIntegrityError(f"corrupt existing raw archive {rel}: {exc}") from exc
-                if not matched:
-                    raise StoreIntegrityError(
-                        f"existing raw archive {rel} does not match expected digest {digest}"
-                    ) from None
+                check_existing()
             except OSError as exc:
                 if exc.errno not in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP):
                     raise
-                with p.open("xb") as f:
-                    f.write(gz_bytes)
+                # No hard links here: create the archive in place. If another copy appeared
+                # first, accept it only when it holds the same body.
+                try:
+                    _write_file_durable(p, gz_bytes)
+                except FileExistsError:
+                    check_existing()
+            _fsync_dir(p.parent)
         finally:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
@@ -1045,7 +1244,7 @@ class Store:
         if not rows:
             if p.exists():
                 self._record_for_txn(rel)
-                p.unlink()
+                self._unlink_durable(p)
             return
         self._record_for_txn(rel)
         content = "".join(dumps(r) + "\n" for r in rows).encode("utf-8")
@@ -1126,12 +1325,12 @@ class Store:
                     if rec_existed:
                         self._write_bytes_atomic(rec_path, rec_orig_bytes)
                     else:
-                        rec_path.unlink(missing_ok=True)
+                        self._unlink_durable(rec_path)
                 if obs_committed:
                     if obs_existed:
                         self._write_bytes_atomic(obs_path, obs_orig_bytes)
                     else:
-                        obs_path.unlink(missing_ok=True)
+                        self._unlink_durable(obs_path)
                 raise
 
     def append_run(self, month: str, run: dict[str, Any]) -> None:
@@ -1142,7 +1341,7 @@ class Store:
     def _remove_raw(self, rel: str) -> None:
         self._validate_rel_target(rel)
         self._record_for_txn(rel)
-        (self.root / rel).unlink(missing_ok=True)
+        self._unlink_durable(self.root / rel)
 
     @_locked_write
     def write_json(self, rel: str, obj: Any) -> None:
@@ -1223,9 +1422,9 @@ class Store:
         files: dict[str, Any] = {}
         total = 0
         for rel, p in regular:
-            entry: dict[str, Any] = {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
-            if rel.endswith(".jsonl"):
-                entry["rows"] = _count_jsonl_rows(p)
+            # Size, digest and row count all come from the same read, so the entry describes
+            # one version of the file even if something else touches it meanwhile.
+            entry = _scan_file_entry(p, count_rows=rel.endswith(".jsonl"))
             files[rel] = entry
             total += entry["bytes"]
         doc = {
@@ -1291,6 +1490,7 @@ class Store:
         obs_base = self.root / "obs"
         obs_sources: set[str] = set()
         obs_by_source: dict[str, dict[tuple[str, int], dict[str, Any]]] = {}
+        keys_by_source: dict[str, dict[tuple[str, int], bool]] = defaultdict(dict)
         if obs_base.is_dir() and not obs_base.is_symlink():
             for src_dir in sorted(p for p in obs_base.iterdir() if p.is_dir() and not p.is_symlink()):
                 src_id = src_dir.name
@@ -1315,7 +1515,17 @@ class Store:
                                 bad.append(f"malformed observation fields in {ctx}")
                                 continue
                             if isinstance(row.get("run_id"), str):
-                                idx[(row["run_id"], int(r_order))] = row
+                                key = (row["run_id"], int(r_order))
+                                legacy = _is_legacy_run_row(row)
+                                seen_keys = keys_by_source[src_id]
+                                if key in seen_keys and legacy and seen_keys[key]:
+                                    # Rows of one schema-1 run share (run_id, 0): no receipt base.
+                                    idx.pop(key, None)
+                                    continue
+                                if key in seen_keys:
+                                    bad.append(f"duplicate run_id/source_order {key[0]}/{key[1]} in {ctx}")
+                                seen_keys[key] = legacy
+                                idx[key] = row
                     except (OSError, ValueError, TypeError, KeyError) as exc:
                         bad.append(f"malformed observation log {rel}: {exc}")
 
@@ -1352,6 +1562,10 @@ class Store:
                             ):
                                 bad.append(f"malformed receipt fields in {ctx}")
                                 continue
+                            r_key = (rec["run_id"], int(s_ord))
+                            if r_key in keys_by_source[src_id]:
+                                bad.append(f"duplicate run_id/source_order {r_key[0]}/{r_key[1]} in {ctx}")
+                            keys_by_source[src_id][r_key] = False
                             try:
                                 ev_dt = parse_utc(rec["event_time"])
                                 parse_utc(rec["first_observed_time"])

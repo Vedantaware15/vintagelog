@@ -9,9 +9,9 @@ Times on every stored observation (all UTC, ISO-8601):
   available_time          when a user could have known it (equal to first_observed_time)
   assumed_available_time  estimate for historical analysis only: for backfilled rows (explicit
                           backfill or older valid rows in a multi-row response),
-                          min(max(event_time + configured lag, published_time), received_at);
-                          when only publication is known, use it (bounded by event/receipt);
-                          with neither an explicit lag nor publication, use the receipt time;
+                          min(max(event_time + source.assumed_lag, published_time), received_at);
+                          without an assumed lag, min(max(event_time, published_time), received_at),
+                          or received_at when there is no published_time;
                           for live newest valid observations (and failed rows), equal to received_at
 
 One failing source never aborts the remaining sources. Values are never overwritten: changes in
@@ -24,14 +24,17 @@ from __future__ import annotations
 import json
 import os
 import platform
+import time
 import urllib.parse
-from collections.abc import Callable, Collection, Mapping, Sequence
+import warnings
+from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from vintagelog import DATASET, SCHEMA_VERSION, landing
 from vintagelog._time import make_run_id, obs_order_key, parse_utc
+from vintagelog._values import same_state, same_value
 from vintagelog.http import TERMINAL_REFUSAL_STATUS, FetchResult, fetch, iso, same_origin, utcnow
 from vintagelog.quality import DEFAULT_STALE_SOURCE_H, write_quality
 from vintagelog.sources import ParseError, Registry, RequestSpec, Series, Source, validate
@@ -39,6 +42,7 @@ from vintagelog.store import Store, StoreIntegrityError, _locked_write, hydrate_
 
 Fetcher = Callable[..., FetchResult]
 _MAX_STORED_OUTCOMES = 500
+_MAX_INVALID_KEYS = 100
 DEFAULT_CURSOR_OVERLAP = timedelta(minutes=15)
 DEFAULT_PENDING_HORIZON = timedelta(hours=24)
 
@@ -105,10 +109,12 @@ def detect_fetched_by(environ: Mapping[str, str] | None = None) -> str:
     return "local"
 
 
-def _call_fetcher(fetcher: Fetcher, req: RequestSpec) -> FetchResult:
+def _call_fetcher(fetcher: Fetcher, req: RequestSpec, *, deadline_s: float | None = None) -> FetchResult:
+    # Only the built-in fetcher takes a deadline; a custom fetcher keeps its own signature.
+    extra: dict[str, Any] = {"deadline_s": deadline_s} if fetcher is fetch and deadline_s is not None else {}
     if req.headers:
-        return fetcher(req.url, headers=req.headers)
-    return fetcher(req.url)
+        return fetcher(req.url, headers=req.headers, **extra)
+    return fetcher(req.url, **extra)
 
 
 def _entry_usable_ok(entry: Mapping[str, Any]) -> bool:
@@ -163,8 +169,15 @@ def collect_source(
     fetcher: Fetcher,
     collector_commit: str | None,
     max_pages: int | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Fetch, archive, parse, validate, and stage-commit observations for one ``Source``."""
+    """Fetch, archive, parse, validate, and stage-commit observations for one ``Source``.
+
+    ``spec.deadline`` bounds the time spent fetching this source, all pages and retries
+    together; a page that would start after it is not fetched and the source is reported
+    as failed.
+    """
+    started_at = clock()
     use_backfill = backfill and spec.backfill_url is not None
     default_url = spec.backfill_url if use_backfill and spec.backfill_url else spec.url
     entry: dict[str, Any] = {
@@ -229,8 +242,19 @@ def collect_source(
         # a next-page URL on another origin is fetched without them.
         page_headers = req.headers if same_origin(cur_url, req.url) else {}
         page_req = RequestSpec(url=cur_url, headers=page_headers)
+        deadline_s: float | None = None
+        if spec.deadline is not None:
+            deadline_s = spec.deadline.total_seconds() - (clock() - started_at)
+            if deadline_s <= 0:
+                entry["error"] = (
+                    f"page {page_num}: source deadline of {spec.deadline.total_seconds():g}s reached"
+                )
+                if page_num == 1:
+                    entry["http_status"] = None
+                _finalize_raw_entry_meta()
+                return entry
         try:
-            res = _call_fetcher(fetcher, page_req)
+            res = _call_fetcher(fetcher, page_req, deadline_s=deadline_s)
         except ValueError as exc:
             res = FetchResult(url=cur_url, error=f"request: {exc}")
 
@@ -279,6 +303,8 @@ def collect_source(
             raw_parsed = spec.parse(res.body, page_received)
             if isinstance(raw_parsed, (str, bytes, Mapping)):
                 raise ParseError("parser must return a list of observation objects")
+            if isinstance(raw_parsed, Set):
+                raise ParseError("parser must return observations in order, not a set")
             if not isinstance(raw_parsed, Sequence | list):
                 raw_parsed = list(raw_parsed)
             for obs in raw_parsed:
@@ -431,11 +457,28 @@ def collect_source(
         existing_rows = by_event.setdefault(event_key, [])
         cand_key = (page_rx, run_id, source_order)
 
-        # Idempotent retry guard for identical (run_id, source_order).
-        if any(
-            str(r.get("run_id") or "") == run_id and int(r.get("source_order", 0)) == source_order
-            for r in existing_rows
-        ):
+        # Idempotent retry guard for identical (run_id, source_order). A retry must carry the
+        # same record; anything else would leave two different rows under one key.
+        retry_key = (run_id, source_order)
+        stored = next(
+            (
+                r
+                for r in existing_rows
+                if (str(r.get("run_id") or ""), int(r.get("source_order", 0))) == retry_key
+            ),
+            None,
+        )
+        if stored is None and (retry_key in obs_by_key or retry_key in receipt_to_base):
+            raise StoreIntegrityError(
+                f"{spec.id}: run {run_id} record {source_order} is already stored for another "
+                f"event than {obs['series']} at {obs['event_time']}; use a new run id"
+            )
+        if stored is not None:
+            if not same_value(stored["value"], obs["value"]):
+                raise StoreIntegrityError(
+                    f"{spec.id}: run {run_id} record {source_order} is already stored with value "
+                    f"{stored['value']!r}, not {obs['value']!r}; use a new run id"
+                )
             entry["n_same"] += 1
             continue
 
@@ -455,11 +498,14 @@ def collect_source(
 
         page_rx_iso = iso(page_rx)
         assert page_rx_iso is not None
-        if late and (spec.assumed_lag is not None or obs.get("published_time")):
-            lower = event_dt + (spec.assumed_lag or timedelta(0))
+        if late:
+            # With no assumed_lag configured, only the provider's own publication time can move a
+            # backfilled row earlier than its receipt; event_time alone says nothing about when
+            # the value was public.
+            lower = page_rx if spec.assumed_lag is None else event_dt + spec.assumed_lag
             if obs.get("published_time"):
                 pub_dt = parse_utc(str(obs["published_time"]))
-                lower = max(lower, pub_dt)
+                lower = max(event_dt, pub_dt) if spec.assumed_lag is None else max(lower, pub_dt)
             assumed_iso = iso(min(lower, page_rx))
             assert assumed_iso is not None
         else:
@@ -473,13 +519,15 @@ def collect_source(
             else:
                 break
 
-        if (
-            prev is not None
-            and prev["value"] == obs["value"]
-            and prev.get("validation") == validation_state
-            and prev.get("value_norm") == norm
-            and list(prev.get("issues") or []) == issues
-        ):
+        candidate_state = {
+            "value": obs["value"],
+            "validation": validation_state,
+            "value_norm": norm,
+            "unit_norm": s.unit_norm,
+            "issues": issues,
+        }
+        repeats_prev = prev is not None and same_state(prev, candidate_state)
+        if prev is not None and repeats_prev:
             prev_key = (str(prev.get("run_id") or ""), int(prev.get("source_order", 0)))
             base_key = receipt_to_base.get(prev_key, prev_key)
             base_row = obs_by_key.get(base_key)
@@ -549,12 +597,15 @@ def collect_source(
             "collector_commit": collector_commit,
             "extra": dict(obs.get("extra") or {}),
         }
-        if prev is not None and prev["value"] != obs["value"]:
+        if prev is not None and not same_value(prev["value"], obs["value"]):
             row["revises"] = {
                 "value": prev["value"],
                 "first_observed_time": prev["first_observed_time"],
             }
             entry["n_revised"] += 1
+        elif repeats_prev:
+            # A repeat of a legacy schema-1 row, whose shared (run_id, 0) key can't be a receipt base.
+            entry["n_same"] += 1
         elif prev is not None:
             row["validation_change"] = {
                 "previous_validation": prev.get("validation"),
@@ -586,6 +637,117 @@ def collect_source(
     return entry
 
 
+_StatusHistory = dict[str, dict[str, dict[str, Any]]]
+
+
+def _index_run(history: _StatusHistory, rec: Mapping[str, Any], event_time_fallback: str) -> None:
+    rid = str(rec.get("run_id") or "")
+    actor = _run_actor(rec)
+    rec_at = str(rec.get("finished") or rec.get("started") or event_time_fallback)
+    for src_entry in rec.get("sources") or ():
+        sid = str(src_entry.get("source") or "")
+        if not sid:
+            continue
+        key = rid or f"{rec_at}:{sid}"
+        history.setdefault(sid, {})[key] = _outcome_from_entry(
+            src_entry,
+            run_id=rid,
+            fetched_by=actor,
+            fallback_at=rec_at,
+        )
+
+
+def _merge_outcomes(
+    st: dict[str, Any],
+    run_outcomes: Mapping[str, dict[str, Any]],
+    new_key: str | None,
+    new_outcome: dict[str, Any] | None,
+) -> None:
+    """Merge run outcomes into one source's status entry and refresh its derived fields."""
+    # Merge persisted runs/, prior status outcomes (for direct update_status calls), and new entry.
+    merged: dict[str, dict[str, Any]] = {}
+    for k, outcome in run_outcomes.items():
+        merged[k] = outcome
+    prior_outcomes = st.get("outcomes")
+    if isinstance(prior_outcomes, list):
+        for o in prior_outcomes:
+            if isinstance(o, dict) and isinstance(o.get("at"), str):
+                k = str(o.get("run_id") or o["at"])
+                merged.setdefault(k, dict(o))
+    elif not merged:
+        # Backward compatibility with schema-1 status.json lacking outcomes[] and runs/.
+        if isinstance(st.get("last_ok"), str) and st["last_ok"]:
+            merged[f"legacy-ok:{st['last_ok']}"] = {
+                "at": st["last_ok"],
+                "run_id": "",
+                "by": st.get("last_ok_by") or "unknown",
+                "ok": True,
+                "transport_ok": True,
+                "error": None,
+                "http_status": 200,
+                "newest_event_time": st.get("last_newest_event_time"),
+            }
+        le = st.get("last_error")
+        if isinstance(le, dict) and isinstance(le.get("at"), str) and le["at"]:
+            merged[str(le.get("run_id") or f"legacy-err:{le['at']}")] = {
+                "at": le["at"],
+                "run_id": str(le.get("run_id") or ""),
+                "by": le.get("by") or "unknown",
+                "ok": False,
+                "transport_ok": False,
+                "error": le.get("error"),
+                "http_status": le.get("http_status"),
+                "newest_event_time": None,
+            }
+
+    if new_key is not None and new_outcome is not None:
+        merged[new_key] = new_outcome
+
+    ordered = sorted(
+        merged.values(),
+        key=lambda o: (parse_utc(str(o["at"])), str(o.get("run_id") or "")),
+    )
+    if len(ordered) > _MAX_STORED_OUTCOMES:
+        ordered = ordered[-_MAX_STORED_OUTCOMES:]
+
+    # Derive last_ok (usable), last_transport_ok, last_error, and chronological failure streak.
+    usable_ok_list = [o for o in ordered if o.get("ok")]
+    transport_ok_list = [o for o in ordered if o.get("transport_ok")]
+    fail_list = [o for o in ordered if not o.get("ok")]
+
+    if usable_ok_list:
+        latest_ok = usable_ok_list[-1]
+        st["last_ok"] = latest_ok["at"]
+        st["last_usable_ok"] = latest_ok["at"]
+        st["last_ok_by"] = latest_ok["by"]
+        st["last_newest_event_time"] = latest_ok.get("newest_event_time")
+    else:
+        st.pop("last_ok", None)
+        st.pop("last_usable_ok", None)
+
+    if transport_ok_list:
+        st["last_transport_ok"] = transport_ok_list[-1]["at"]
+        st["last_transport_ok_by"] = transport_ok_list[-1]["by"]
+
+    if fail_list:
+        latest_err = fail_list[-1]
+        st["last_error"] = {
+            "at": latest_err["at"],
+            "run_id": latest_err["run_id"],
+            "by": latest_err["by"],
+            "error": latest_err["error"],
+            "http_status": latest_err["http_status"],
+        }
+
+    streak = 0
+    for o in reversed(ordered):
+        if o.get("ok"):
+            break
+        streak += 1
+    st["consecutive_failures"] = streak
+    st["outcomes"] = ordered
+
+
 def update_status(
     store: Store,
     registry: Registry,
@@ -595,6 +757,7 @@ def update_status(
     run_id: str,
     fetched_by: str,
     run_at: str | None = None,
+    history: _StatusHistory | None = None,
 ) -> dict[str, Any]:
     """Update ``status.json`` from chronologically ordered outcomes (usable vs transport success)."""
     doc = store.status()
@@ -603,67 +766,28 @@ def update_status(
     srcs: dict[str, Any] = doc.setdefault("sources", {})
     event_time_fallback = run_at or iso(now) or ""
 
-    # Gather historical outcomes from persisted runs/ once per update_status call.
-    runs_by_source: dict[str, dict[str, dict[str, Any]]] = {}
-    for rec in store.runs():
-        rid = str(rec.get("run_id") or "")
-        actor = _run_actor(rec)
-        rec_at = str(rec.get("finished") or rec.get("started") or event_time_fallback)
-        for src_entry in rec.get("sources") or ():
-            sid = str(src_entry.get("source") or "")
-            if not sid:
-                continue
-            key = rid or f"{rec_at}:{sid}"
-            runs_by_source.setdefault(sid, {})[key] = _outcome_from_entry(
-                src_entry,
-                run_id=rid,
-                fetched_by=actor,
-                fallback_at=rec_at,
-            )
+    # Read only the run records appended since the last update. status.json keeps the byte
+    # offset reached in each runs/ file, so a long history is not read on every run. A missing
+    # or stale offset reads that file from the start; merging is keyed, so reading a record
+    # twice changes nothing. A caller that passes ``history`` has read the records already,
+    # so only the offsets move forward.
+    runs_read = doc.get("runs_read")
+    new_runs, doc["runs_read"] = store.runs_since(runs_read if isinstance(runs_read, dict) else {})
+    incremental = history is None
+    if history is None:
+        history = {}
+        for rec in new_runs:
+            _index_run(history, rec, event_time_fallback)
 
+    entry_sources: set[str] = set()
     for e in entries:
         sid = e["source"]
+        entry_sources.add(sid)
         st = srcs.setdefault(sid, {"consecutive_failures": 0})
         spec = registry[sid]
         st["provider"] = spec.provider
         st["attribution"] = spec.attribution
         st["terms_url"] = spec.terms_url
-
-        # Merge persisted runs/, prior status outcomes (for direct update_status calls), and new entry.
-        merged: dict[str, dict[str, Any]] = {}
-        for k, outcome in runs_by_source.get(sid, {}).items():
-            merged[k] = outcome
-        prior_outcomes = st.get("outcomes")
-        if isinstance(prior_outcomes, list):
-            for o in prior_outcomes:
-                if isinstance(o, dict) and isinstance(o.get("at"), str):
-                    k = str(o.get("run_id") or o["at"])
-                    merged.setdefault(k, dict(o))
-        elif not merged:
-            # Backward compatibility with schema-1 status.json lacking outcomes[] and runs/.
-            if isinstance(st.get("last_ok"), str) and st["last_ok"]:
-                merged[f"legacy-ok:{st['last_ok']}"] = {
-                    "at": st["last_ok"],
-                    "run_id": "",
-                    "by": st.get("last_ok_by") or "unknown",
-                    "ok": True,
-                    "transport_ok": True,
-                    "error": None,
-                    "http_status": 200,
-                    "newest_event_time": st.get("last_newest_event_time"),
-                }
-            le = st.get("last_error")
-            if isinstance(le, dict) and isinstance(le.get("at"), str) and le["at"]:
-                merged[str(le.get("run_id") or f"legacy-err:{le['at']}")] = {
-                    "at": le["at"],
-                    "run_id": str(le.get("run_id") or ""),
-                    "by": le.get("by") or "unknown",
-                    "ok": False,
-                    "transport_ok": False,
-                    "error": le.get("error"),
-                    "http_status": le.get("http_status"),
-                    "newest_event_time": None,
-                }
 
         new_outcome = _outcome_from_entry(
             e,
@@ -671,51 +795,14 @@ def update_status(
             fetched_by=fetched_by,
             fallback_at=event_time_fallback,
         )
-        merged[run_id or f"{new_outcome['at']}:{sid}"] = new_outcome
-
-        ordered = sorted(
-            merged.values(),
-            key=lambda o: (parse_utc(str(o["at"])), str(o.get("run_id") or "")),
+        _merge_outcomes(
+            st,
+            history.get(sid, {}),
+            run_id or f"{new_outcome['at']}:{sid}",
+            new_outcome,
         )
-        if len(ordered) > _MAX_STORED_OUTCOMES:
-            ordered = ordered[-_MAX_STORED_OUTCOMES:]
-
-        # Derive last_ok (usable), last_transport_ok, last_error, and chronological failure streak.
-        usable_ok_list = [o for o in ordered if o.get("ok")]
-        transport_ok_list = [o for o in ordered if o.get("transport_ok")]
-        fail_list = [o for o in ordered if not o.get("ok")]
-
-        if usable_ok_list:
-            latest_ok = usable_ok_list[-1]
-            st["last_ok"] = latest_ok["at"]
-            st["last_usable_ok"] = latest_ok["at"]
-            st["last_ok_by"] = latest_ok["by"]
-            st["last_newest_event_time"] = latest_ok.get("newest_event_time")
-        else:
-            st.pop("last_ok", None)
-            st.pop("last_usable_ok", None)
-
-        if transport_ok_list:
-            st["last_transport_ok"] = transport_ok_list[-1]["at"]
-            st["last_transport_ok_by"] = transport_ok_list[-1]["by"]
-
-        if fail_list:
-            latest_err = fail_list[-1]
-            st["last_error"] = {
-                "at": latest_err["at"],
-                "run_id": latest_err["run_id"],
-                "by": latest_err["by"],
-                "error": latest_err["error"],
-                "http_status": latest_err["http_status"],
-            }
-
-        streak = 0
-        for o in reversed(ordered):
-            if o.get("ok"):
-                break
-            streak += 1
-        st["consecutive_failures"] = streak
-        st["outcomes"] = ordered
+        # Older outcomes cannot re-enter the newest window as more runs arrive.
+        history[sid] = {str(o.get("run_id") or o["at"]): o for o in st["outcomes"]}
         if "coverage" in e:
             st["last_coverage"] = e["coverage"]
         else:
@@ -724,6 +811,12 @@ def update_status(
             st["last_warnings"] = list(e["warnings"])
         else:
             st.pop("last_warnings", None)
+
+    # Runs that never reached status.json (for example a status file restored from an older
+    # copy) still count for sources that already have a status entry.
+    for sid, run_outcomes in history.items() if incremental else ():
+        if sid not in entry_sources and isinstance(srcs.get(sid), dict):
+            _merge_outcomes(srcs[sid], run_outcomes, None, None)
 
     store.write_json("status.json", doc)
     return doc
@@ -826,6 +919,7 @@ def ingest_worker_run(
     *,
     collector_commit: str | None,
     now: datetime,
+    history: _StatusHistory | None = None,
 ) -> dict[str, Any]:
     """Replay one Worker run into ``store`` through the same parsing and validation pipeline.
 
@@ -873,7 +967,9 @@ def ingest_worker_run(
         record["ignored_sources"] = ignored
     store.append_run(f"{run_id[:4]}-{run_id[4:6]}", record)
     run_at = rec.get("finished") or rec.get("started") or iso(now)
-    update_status(store, registry, entries, now, run_id=run_id, fetched_by="worker", run_at=run_at)
+    update_status(
+        store, registry, entries, now, run_id=run_id, fetched_by="worker", run_at=run_at, history=history
+    )
     return record
 
 
@@ -885,6 +981,7 @@ def _record_unsupported_worker_run(
     collector_commit: str | None,
     worker_version: str | None,
     now: datetime,
+    history: _StatusHistory | None = None,
 ) -> dict[str, Any]:
     rid = str(u["run_id"])
     fallback_dt = landing.parse_run_id_utc(rid)
@@ -957,7 +1054,10 @@ def _record_unsupported_worker_run(
         record["ignored_sources"] = ignored
     store.append_run(f"{rid[:4]}-{rid[4:6]}", record)
     if entries:
-        update_status(store, registry, entries, now, run_id=rid, fetched_by="worker", run_at=finished_str)
+        update_status(
+            store, registry, entries, now, run_id=rid, fetched_by="worker", run_at=finished_str,
+            history=history,
+        )
     return record
 
 
@@ -971,6 +1071,7 @@ def pull_worker(
     token: Callable[[], str],
     now: Callable[[], datetime],
     worker_allowed_origins: Collection[str] | None = None,
+    worker_after: str | None = None,
     cursor_overlap: timedelta = DEFAULT_CURSOR_OVERLAP,
     pending_horizon: timedelta = DEFAULT_PENDING_HORIZON,
 ) -> list[dict[str, Any]]:
@@ -982,12 +1083,25 @@ def pull_worker(
     """
     if cursor_overlap < timedelta(0):
         raise ValueError("cursor_overlap must be non-negative")
-    seen = {r["run_id"] for r in store.runs() if r.get("trigger") == landing.TRIGGER}
+    if cursor_overlap == timedelta(0):
+        warnings.warn(
+            "cursor_overlap=0 turns off the overlap window: a Worker run that becomes visible in KV "
+            "after a newer run was pulled is missed unless it was reported as unreadable",
+            UserWarning,
+            stacklevel=2,
+        )
+    seen: set[str] = set()
+    history: _StatusHistory = {}
+    now_dt = now().astimezone(UTC)
+    fallback = iso(now_dt) or ""
+    for rec in store.runs():
+        if rec.get("trigger") == landing.TRIGGER:
+            seen.add(rec["run_id"])
+        _index_run(history, rec, fallback)
     prev_high_water = max(seen) if seen else None
 
     prior_doc = store.status()
     prior_w = prior_doc.get("worker") if isinstance(prior_doc.get("worker"), dict) else {}
-    now_dt = now().astimezone(UTC)
 
     active_pending: list[dict[str, str]] = []
     recorded_gaps: list[dict[str, Any]] = [
@@ -1047,9 +1161,15 @@ def pull_worker(
         ) - timedelta(seconds=1)
         after = min_p.strftime("%Y%m%dT%H%M%SZ")
 
+    if worker_after is not None:
+        landing.parse_run_id_utc(worker_after)
+        # Backfill may extend the window, never skip pending or recent runs.
+        after = min(after, worker_after) if after is not None else worker_after
+
     done: list[dict[str, Any]] = []
     unsupported_batch: list[dict[str, Any]] = []
     unreadable_batch: list[str] = []
+    invalid_keys: list[str] = []
     late_runs_recovered = 0
     error: str | None = None
     version: str | None = None
@@ -1064,6 +1184,7 @@ def pull_worker(
             allowed_origins=worker_allowed_origins,
             unsupported_out=unsupported_batch,
             unreadable_out=unreadable_batch,
+            invalid_keys_out=invalid_keys,
         )
         batch_items: list[tuple[str, bool, dict[str, Any]]] = [
             (rec["run_id"], False, rec) for rec in runs
@@ -1073,7 +1194,10 @@ def pull_worker(
             if not is_unsupported:
                 if rid not in seen:
                     done.append(
-                        ingest_worker_run(store, registry, item, collector_commit=collector_commit, now=now())
+                        ingest_worker_run(
+                            store, registry, item, collector_commit=collector_commit, now=now(),
+                            history=history,
+                        )
                     )
                     if prev_high_water is not None and rid < prev_high_water:
                         late_runs_recovered += 1
@@ -1087,6 +1211,7 @@ def pull_worker(
                             item,
                             collector_commit=collector_commit,
                             worker_version=version,
+                            history=history,
                             now=now(),
                         )
                     )
@@ -1129,6 +1254,12 @@ def pull_worker(
             "unreconciled_gaps": recorded_gaps[-50:],
         }
     )
+    # KV keys under run/ whose names are not valid run ids are never pulled; list them so
+    # an operator can see and delete them.
+    if invalid_keys:
+        w["invalid_keys"] = sorted(set(invalid_keys))[:_MAX_INVALID_KEYS]
+    else:
+        w.pop("invalid_keys", None)
     store.write_json("status.json", doc)
     return done
 
@@ -1311,6 +1442,7 @@ def process(
     worker_repository: str | None = None,
     worker_allowed_origins: Collection[str] | None = None,
     worker_oidc_request_origins: Collection[str] | None = None,
+    worker_after: str | None = None,
     cursor_overlap: timedelta = DEFAULT_CURSOR_OVERLAP,
     direct_if_older: timedelta | None = None,
     fetcher: Fetcher | None = None,
@@ -1357,6 +1489,7 @@ def process(
                     token=token_fn,
                     now=now,
                     worker_allowed_origins=worker_allowed_origins,
+                    worker_after=worker_after,
                     cursor_overlap=cursor_overlap,
                 )
             refused = _refused_in_worker_runs(out["worker_runs"])

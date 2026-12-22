@@ -35,6 +35,7 @@ from vintagelog._time import (
     resolve_local_cutoff,
     strict_eligible_at,
 )
+from vintagelog._values import same_state, same_value
 from vintagelog.store import Store
 
 BASES = ("observed", "assumed")
@@ -110,9 +111,9 @@ def revision_history(
             continue
         key = (row["series"], row["source"], event)
         prior = previous.get(key)
-        value_changed = prior is not None and row["value"] != prior["value"]
+        value_changed = prior is not None and not same_value(row["value"], prior["value"])
         validation_changed = prior is not None and row.get("validation") != prior.get("validation")
-        changed = value_changed or validation_changed
+        changed = prior is not None and not same_state(row, prior)
         lag = None
         delta = None
         if prior is not None and changed:
@@ -181,7 +182,7 @@ def _effective_chain(
                     row_dt = parse_utc(str(row["first_observed_time"]))
                     if prev_dt < row_dt:
                         is_rev = True
-        elif row["value"] == last_row["value"] and row.get("validation") == last_row.get("validation"):
+        elif same_state(row, last_row):
             # Keep the first eligible receipt of this transition. Under
             # basis="assumed", a later equivalent receipt can only clear a
             # legacy +1s strict_eligible_at guard on a revision; it must never
@@ -203,7 +204,7 @@ def _effective_chain(
                     "value": last_row["value"],
                     "first_observed_time": last_row["first_observed_time"],
                 }
-                if row["value"] != last_row["value"]
+                if not same_value(row["value"], last_row["value"])
                 else None
             )
         known_dt = _known_from_dt(row, basis, is_revision=is_rev)
@@ -238,12 +239,6 @@ def _known_from_dt(row: dict[str, Any], basis: str, *, is_revision: bool) -> dat
             return max(assumed_dt, obs_strict)
         return assumed_dt
     raise ValueError(f"basis must be one of {BASES}")
-
-
-def _known_from(row: dict[str, Any], basis: str, *, is_revision: bool | None = None) -> str:
-    """Return the microsecond UTC ISO timestamp from which ``row`` is eligible under ``basis``."""
-    rev_flag = bool(row.get("revises")) if is_revision is None else is_revision
-    return _iso(_known_from_dt(row, basis, is_revision=rev_flag))
 
 
 def _vintage_with_known(
@@ -310,6 +305,27 @@ def as_of(
     return vintage[-1][0] if vintage else None
 
 
+def _receipt_schedule(
+    series_rows: list[dict[str, Any]], basis: str
+) -> tuple[dict[datetime, list[dict[str, Any]]], list[tuple[datetime, datetime]]]:
+    # A chain can change only when a receipt becomes eligible. Under the
+    # assumed basis the original and revision thresholds can differ. Schedule
+    # both and let _effective_chain decide which actually applies.
+    by_event: dict[datetime, list[dict[str, Any]]] = defaultdict(list)
+    changes: list[tuple[datetime, datetime]] = []
+    for row in series_rows:
+        event = parse_utc(str(row["event_time"]))
+        by_event[event].append(row)
+        known = _known_from_dt(row, basis, is_revision=False)
+        changes.append((known, event))
+        if basis == "assumed":
+            revision = max(known, strict_eligible_at(str(row["first_observed_time"])))
+            if revision != known:
+                changes.append((revision, event))
+    changes.sort()
+    return by_event, changes
+
+
 def daily(
     series_rows: list[dict[str, Any]],
     start: date,
@@ -338,12 +354,32 @@ def daily(
     if basis not in BASES:
         raise ValueError(f"basis must be one of {BASES}")
     out: list[dict[str, Any]] = []
+    if start > end:
+        return out
+
+    by_event, changes = _receipt_schedule(series_rows, basis)
+    cursor = 0
+    latest: datetime | None = None
+    selected: tuple[dict[str, Any], datetime] | None = None
     d = start
     while d <= end:
         t = resolve_local_cutoff(d, decision_time, nonexistent=nonexistent)
-        vintage = _vintage_with_known(series_rows, t, basis)
-        if vintage:
-            r, known_dt = vintage[-1]
+        changed = set()
+        while cursor < len(changes) and changes[cursor][0] <= t:
+            changed.add(changes[cursor][1])
+            cursor += 1
+        # Once visible an event stays visible. Only newer events or changes
+        # to the selected event can affect the last row of the vintage.
+        for event in sorted(changed, reverse=True):
+            if latest is not None and event < latest:
+                break
+            chain = _effective_chain(by_event[event], t, basis)
+            if chain:
+                latest = event
+                selected = chain[-1][:2]
+                break
+        if selected:
+            r, known_dt = selected
             known_str: str | None = _iso(known_dt)
             age_h: float | None = round(
                 (t - parse_utc(str(r["event_time"]))).total_seconds() / 3600,
