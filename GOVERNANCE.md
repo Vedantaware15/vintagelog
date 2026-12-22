@@ -58,13 +58,48 @@ so leave those out.
 
 Only the maintainer publishes releases. A release goes like this:
 
-1. A pull request sets the new version and moves the `Unreleased` entries in
-   [CHANGELOG.md](CHANGELOG.md) under that version.
-2. It is merged once CI passes.
-3. The maintainer pushes a `vX.Y.Z` tag. The `Release` workflow
-   (`.github/workflows/release.yml`) lints, tests and builds the package, then
-   publishes it to PyPI with Trusted Publishing, so no PyPI token is stored in
-   this repository.
+1. The maintainer adds the "Changelog line" of every pull request merged
+   since the last tag (listed by `git log --merges --first-parent <last tag>..HEAD`)
+   under `Unreleased` in [CHANGELOG.md](CHANGELOG.md).
+2. A pull request sets the new version and moves the `Unreleased` entries
+   under that version, and refreshes [CONTRIBUTORS.md](CONTRIBUTORS.md).
+3. It is merged once CI passes. Before the tag is created, all of this holds:
+   - the release commit is on `main` and every CI job on it is green;
+   - no open bug that loses data or gives wrong results is new since the last
+     release, and the ones that remain are named in the release notes;
+   - no dependency has a known vulnerability (Dependabot alerts, `pip-audit`);
+   - the version number is the same everywhere it is written, and the
+     changelog says what a user has to change when upgrading;
+   - the built wheel installs in a clean environment and over the previous
+     release, and the README quickstart works with it.
+4. The maintainer pushes a `vX.Y.Z` tag. The `Release` workflow
+   (`.github/workflows/release.yml`) stops unless the tagged commit is on
+   `main`, lints, tests and builds the package, and stops if the tag does not
+   match the version. The upload to PyPI then waits until the maintainer
+   approves it in the `pypi` environment. It uses Trusted Publishing, so no
+   PyPI token is stored in this repository. Starting the workflow by hand on
+   `main` rehearses all of this without uploading anything.
+5. The maintainer publishes a GitHub release for the tag with GitHub's
+   generated release notes, which name the author of every pull request merged
+   since the last release and list first-time contributors.
+
+## Recognition
+
+Every contribution counts, not only code: bug reports, reviews, tests,
+documentation and helpful discussion.
+
+- [CONTRIBUTORS.md](CONTRIBUTORS.md) lists everyone whose pull request has been
+  merged, and everyone who has reported an issue or reviewed a pull request,
+  with links to their work. It is generated from the repository's public
+  history and refreshed before each release.
+- Release notes name the author of every pull request in that release.
+- Contributors who come back regularly may be invited to review related pull
+  requests or to give early feedback on proposals. Repository permissions
+  (such as triage or write access) are granted only by the maintainer, case by
+  case, and are never automatic.
+- Recognition uses only public GitHub usernames and links. To be left out of
+  CONTRIBUTORS.md, or listed differently, open an issue or say so in a pull
+  request.
 
 ## Security
 

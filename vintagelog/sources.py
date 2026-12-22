@@ -14,6 +14,7 @@ import json
 import math
 import tomllib
 import urllib.parse
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -23,6 +24,7 @@ from typing import Any
 from vintagelog import DATASET
 from vintagelog._time import iso_event, parse_utc
 from vintagelog.http import iso
+from vintagelog.redact import param_name, param_names, redact_url
 from vintagelog.store import validate_source_id
 
 ENTRY_POINT_GROUP = "vintagelog.sources"
@@ -133,12 +135,20 @@ class Source:
     max_pages: int = 1
     backfill_max_pages: int | None = None
     next_page: NextPage | None = None
+    deadline: timedelta | None = timedelta(minutes=10)
+    redact_params: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         validate_source_id(self.id)
+        if not isinstance(self.redact_params, (list, tuple)) or not all(
+            isinstance(name, str) and name.strip() for name in self.redact_params
+        ):
+            raise ValueError(f"Source {self.id!r}: redact_params must be a list of query parameter names")
+        object.__setattr__(self, "redact_params", tuple(name.strip() for name in self.redact_params))
         _validate_https_url(self.url, label=f"Source {self.id!r}: url")
         if self.backfill_url is not None:
             _validate_https_url(self.backfill_url, label=f"Source {self.id!r}: backfill_url")
+        self._check_redact_params()
         if not (self.terms_url.startswith("https://") or self.terms_url.startswith("http://")):
             raise ValueError(f"Source {self.id!r}: terms_url must be a valid HTTP(S) URL")
         if not self.attribution or not self.attribution.strip():
@@ -166,6 +176,25 @@ class Source:
             or self.backfill_max_pages < 1
         ):
             raise ValueError(f"Source {self.id!r}: backfill_max_pages must be a positive integer")
+        if self.deadline is not None and (
+            not isinstance(self.deadline, timedelta) or self.deadline <= timedelta(0)
+        ):
+            raise ValueError(f"Source {self.id!r}: deadline must be a positive timedelta or None")
+
+    def _check_redact_params(self) -> None:
+        """Refuse a misspelled name, which would leave the credential in the stored URL."""
+        present = param_names(self.url) | param_names(self.backfill_url or "")
+        missing = [name for name in self.redact_params if param_name(name) not in present]
+        if not missing:
+            return
+        problem = f"Source {self.id!r}: redact_params names {missing}, not in url or backfill_url"
+        if self.request_builder is None and self.next_page is None:
+            raise ValueError(problem)
+        warnings.warn(
+            f"{problem}; check the spelling unless a request builder or paginator adds it",
+            UserWarning,
+            stacklevel=4,
+        )
 
     def build_request(self, *, backfill: bool = False) -> RequestSpec:
         """Build the HTTPS GET request for this source (live or backfill)."""
@@ -173,6 +202,10 @@ class Source:
             return self.request_builder(backfill)
         target = self.backfill_url if backfill and self.backfill_url else self.url
         return RequestSpec(url=target, headers=dict(self.headers))
+
+    def stored_url(self, url: str) -> str:
+        """Return ``url`` as it is written to the store, without the values of credentials."""
+        return redact_url(url, self.redact_params)
 
     def series_cadence(self, series_id: str) -> str:
         """Return the effective cadence for ``series_id`` (series override or source default)."""
@@ -703,6 +736,14 @@ def load_config(path: Path) -> Config:
                 raise ValueError(f"Source {src_id!r}: {field_name} must be finite and non-negative")
         max_pages = src_raw.get("max_pages", 1)
         backfill_max_pages = src_raw.get("backfill_max_pages")
+        deadline: timedelta | None = Source.deadline
+        if "deadline_s" in src_raw:
+            deadline_raw = src_raw["deadline_s"]
+            deadline_val = _check_finite_number(deadline_raw, label=f"Source {src_id!r}: deadline_s")
+            if deadline_val <= 0:
+                raise ValueError(f"Source {src_id!r}: deadline_s must be positive")
+            deadline = timedelta(seconds=deadline_val)
+        redact_params = src_raw.get("redact_params", ())
         pagination_ref = src_raw.get("pagination")
         next_page: NextPage | None = None
         if pagination_ref is None:
@@ -731,6 +772,8 @@ def load_config(path: Path) -> Config:
             max_pages=max_pages,
             backfill_max_pages=backfill_max_pages,
             next_page=next_page,
+            deadline=deadline,
+            redact_params=redact_params,
         )
         registry.register(source)
 

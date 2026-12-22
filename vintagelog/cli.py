@@ -72,6 +72,13 @@ def _cmd_collect(args: argparse.Namespace) -> int:
         worker_url = env_worker
     else:
         worker_url = cfg.worker.url
+    if args.worker_after is not None:
+        if not worker_url:
+            _cli_error("--worker-after requires a configured Worker")
+        try:
+            landing.parse_run_id_utc(args.worker_after)
+        except ValueError:
+            _cli_error("--worker-after requires a valid Worker run ID")
     worker_origins = os.environ.get("VINTAGELOG_WORKER_ALLOWED_ORIGINS", "").strip()
     oidc_origins = os.environ.get("VINTAGELOG_OIDC_REQUEST_ORIGINS", "").strip()
     worker_allowed_origins = (
@@ -91,6 +98,7 @@ def _cmd_collect(args: argparse.Namespace) -> int:
             trigger=args.trigger,
             collector_commit=commit,
             worker_url=worker_url or None,
+            worker_after=args.worker_after,
             worker_audience=cfg.worker.audience,
             worker_repository=cfg.worker.repository,
             worker_allowed_origins=worker_allowed_origins,
@@ -155,9 +163,7 @@ def _cmd_collect(args: argparse.Namespace) -> int:
                 attempted_usable += 1
             else:
                 failed_sources.append(sid)
-    if failed_sources:
-        if args.allow_partial and attempted_usable > 0:
-            return 0
+    if failed_sources and not (args.allow_partial and attempted_usable > 0):
         print(
             f"error: no usable data collected for source(s): {', '.join(failed_sources)}",
             file=sys.stderr,
@@ -452,7 +458,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_collect.add_argument(
         "--allow-partial",
         action="store_true",
-        help="exit 0 when at least one requested source succeeds and another produces no usable data",
+        help=(
+            "exit 0 when at least one requested source succeeds and another produces no usable data; "
+            "an unrecovered Worker pull failure still exits 1"
+        ),
+    )
+    p_collect.add_argument(
+        "--worker-after",
+        metavar="RUN_ID",
+        help="extend the Worker replay window back to this exclusive cursor for one pull",
     )
     p_collect.set_defaults(func=_cmd_collect)
 

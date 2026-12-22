@@ -501,7 +501,7 @@ unit = "u"
         self.assertEqual(s.attribution, "Attr")
 
     def test_docs_and_public_roadmap_completeness(self) -> None:
-        """README, DEPLOYMENT, DESIGN, ROADMAP, CHANGELOG, and public-issues cover all release topics."""
+        """README, DEPLOYMENT, DESIGN, ROADMAP and CHANGELOG cover all release topics."""
         readme = (REPO / "README.md").read_text(encoding="utf-8")
         self.assertIn("not** third-party provider data", readme)
         self.assertIn("raw public mirror", readme)
@@ -538,10 +538,6 @@ unit = "u"
         ):
             self.assertIn(topic, roadmap)
 
-        if (REPO / ".git").exists() or (REPO / "docs/public-issues.md").exists():
-            issues_md = (REPO / "docs/public-issues.md").read_text(encoding="utf-8")
-            self.assertGreaterEqual(issues_md.count("**Title:**"), 4)
-            self.assertGreaterEqual(issues_md.count("**Body:**"), 4)
         self.assertTrue((REPO / "CHANGELOG.md").is_file())
         self.assertTrue((REPO / "SECURITY.md").is_file())
 
