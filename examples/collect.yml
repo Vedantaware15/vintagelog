@@ -86,6 +86,8 @@ jobs:
           VINTAGELOG_OIDC_REQUEST_ORIGINS: ${{ vars.VINTAGELOG_OIDC_REQUEST_ORIGINS }}
           BACKFILL: ${{ inputs.backfill }}
           DIRECT: ${{ inputs.direct }}
+          # One line for each variable that a source names in headers_env:
+          # EXAMPLE_API_KEY: ${{ secrets.EXAMPLE_API_KEY }}
         run: |
           args=(collect --config examples/vintagelog.toml --store ../store)
           if [ "$BACKFILL" = true ]; then args+=(--backfill); fi
