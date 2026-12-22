@@ -143,7 +143,7 @@ test("a cron run keeps both responses exactly, with their times, for 90 days", a
   assert.deepEqual(kv.opts.get(keys[0]), { expirationTtl: 90 * 86400 });
   const rec = JSON.parse(kv.data.get(keys[0]));
   assert.equal(rec.schema, 2);
-  assert.equal(rec.worker, "vintagelog-worker-0.2.0");
+  assert.equal(rec.worker, "vintagelog-worker-0.3.0");
   assert.equal(rec.cron, "0 0,12 * * *");
   assert.equal(rec.scheduled_time, "2026-11-06T00:00:00.000Z");
   assert.equal(rec.started, "2026-11-06T00:00:00.250Z");
@@ -262,7 +262,7 @@ test("GET /runs returns the runs after the cursor to the configured workflow", a
   let doc = await r.json();
   assert.deepEqual(doc.runs.map((x) => x.run_id), ["20261105T000000Z", "20261105T120000Z", "20261106T000000Z"]);
   assert.equal(doc.more, false);
-  assert.equal(doc.worker, "vintagelog-worker-0.2.0");
+  assert.equal(doc.worker, "vintagelog-worker-0.3.0");
   r = await get(env, "/runs?after=20261105T120000Z", token);
   doc = await r.json();
   assert.deepEqual(doc.runs.map((x) => x.run_id), ["20261106T000000Z"]);
