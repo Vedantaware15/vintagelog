@@ -4,7 +4,7 @@ All notable changes to `vintagelog` will be documented in this file.
 
 ## Unreleased
 
-## 0.3.0 — 2026-12-21
+## 0.3.0 — 2026-12-22
 
 Stores written before 0.2.0 are readable again, and one slow source no longer holds up a collection run. A source that needs more than 10 minutes for all its pages must set `deadline_s`.
 
