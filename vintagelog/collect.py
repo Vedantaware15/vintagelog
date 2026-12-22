@@ -28,6 +28,7 @@ import time
 import urllib.parse
 import warnings
 from collections.abc import Callable, Collection, Mapping, Sequence, Set
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -37,8 +38,16 @@ from vintagelog._time import make_run_id, obs_order_key, parse_utc
 from vintagelog._values import same_state, same_value
 from vintagelog.http import TERMINAL_REFUSAL_STATUS, FetchResult, fetch, iso, same_origin, utcnow
 from vintagelog.quality import DEFAULT_STALE_SOURCE_H, write_quality
-from vintagelog.redact import hides_parameters, scrub, url_secrets
-from vintagelog.sources import ParseError, Registry, RequestSpec, Series, Source, validate
+from vintagelog.redact import header_secrets, hides_parameters, scrub, url_secrets
+from vintagelog.sources import (
+    HeaderValueError,
+    ParseError,
+    Registry,
+    RequestSpec,
+    Series,
+    Source,
+    validate,
+)
 from vintagelog.store import Store, StoreIntegrityError, _locked_write, hydrate_receipt
 
 Fetcher = Callable[..., FetchResult]
@@ -179,7 +188,8 @@ def collect_source(
 
     ``spec.deadline`` bounds the time spent fetching this source, all pages and retries
     together; a page that would start after it is not fetched and the source is reported
-    as failed. Credentials in the request URLs are left out of the stored URLs and errors.
+    as failed. Credentials in the request URLs are left out of the stored URLs and errors, and
+    header values from the environment (``spec.headers_env``) out of the errors.
     """
     secrets: set[str] = set()
     entry = _collect_source(
@@ -211,7 +221,7 @@ def _collect_source(
     clock: Callable[[], float],
     secrets: set[str],
 ) -> dict[str, Any]:
-    """Do the work of :func:`collect_source` and add the credentials found in URLs to ``secrets``."""
+    """Do the work of :func:`collect_source` and add the credentials of the requests to ``secrets``."""
     started_at = clock()
     use_backfill = backfill and spec.backfill_url is not None
     default_url = spec.backfill_url if use_backfill and spec.backfill_url else spec.url
@@ -239,6 +249,7 @@ def _collect_source(
         req = spec.build_request(backfill=backfill)
         if not isinstance(req, RequestSpec) or not isinstance(req.url, str):
             raise ValueError("build_request must return a RequestSpec with an HTTPS URL")
+        secrets |= header_secrets(req.headers[name] for name, _ in spec.headers_env)
         secrets |= url_secrets(req.url, spec.redact_params)
         u_req = urllib.parse.urlsplit(req.url)
         if (
@@ -249,6 +260,9 @@ def _collect_source(
             or u_req.fragment
         ):
             raise ValueError(f"invalid source URL {req.url!r}")
+    except HeaderValueError as exc:
+        entry["error"] = f"config: {exc}"
+        return entry
     except Exception as exc:
         entry["error"] = f"plugin: {type(exc).__name__}: {exc}"
         return entry
@@ -985,6 +999,9 @@ def ingest_worker_run(
         if spec is None:
             ignored.append(str(src_id))
             continue
+        if spec.headers_env:
+            # The Worker has sent the request. A missing variable must not lose what it captured.
+            spec = replace(spec, headers_env=())
         res = landing.replay(src)
         entries.append(
             collect_source(

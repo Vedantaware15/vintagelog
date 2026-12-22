@@ -12,6 +12,8 @@ import importlib
 import importlib.metadata
 import json
 import math
+import os
+import re
 import tomllib
 import urllib.parse
 import warnings
@@ -29,6 +31,10 @@ from vintagelog.store import validate_source_id
 
 ENTRY_POINT_GROUP = "vintagelog.sources"
 VALID_CADENCES = frozenset({"daily", "monthly", "quarterly", "snapshot"})
+_HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+# Capitals only, as is usual. A key typed here by mistake is then refused in most cases, instead of being
+# taken for the name of a missing variable, which stands in the stored error.
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 
 
 def _check_finite_number(value: Any, *, label: str) -> float:
@@ -42,6 +48,10 @@ def _check_finite_number(value: Any, *, label: str) -> float:
 
 class ParseError(ValueError):
     """Raised when a raw response does not match the source's expected schema."""
+
+
+class HeaderValueError(ValueError):
+    """Raised when the environment holds no usable value for a header in ``headers_env``."""
 
 
 @dataclass(frozen=True)
@@ -137,6 +147,8 @@ class Source:
     next_page: NextPage | None = None
     deadline: timedelta | None = timedelta(minutes=10)
     redact_params: tuple[str, ...] = ()
+    # Header name and the environment variable that holds its value, read for each request.
+    headers_env: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         validate_source_id(self.id)
@@ -180,6 +192,7 @@ class Source:
             not isinstance(self.deadline, timedelta) or self.deadline <= timedelta(0)
         ):
             raise ValueError(f"Source {self.id!r}: deadline must be a positive timedelta or None")
+        self._check_headers_env()
 
     def _check_redact_params(self) -> None:
         """Refuse a misspelled name, which would leave the credential in the stored URL."""
@@ -196,12 +209,47 @@ class Source:
             stacklevel=4,
         )
 
+    def _check_headers_env(self) -> None:
+        if not self.headers_env:
+            return
+        if self.request_builder is not None:
+            raise ValueError(f"Source {self.id!r}: headers_env has no effect with a request builder")
+        used = {name.lower() for name in dict(self.headers)}
+        for name, variable in self.headers_env:
+            if not isinstance(name, str) or not _HEADER_NAME.fullmatch(name):
+                raise ValueError(f"Source {self.id!r}: headers_env holds an invalid header name {name!r}")
+            if name.lower() in used:
+                raise ValueError(f"Source {self.id!r}: header {name!r} is set more than once")
+            used.add(name.lower())
+            if not isinstance(variable, str) or not _ENV_NAME.fullmatch(variable):
+                # Not shown, because it can be the key itself.
+                raise ValueError(
+                    f"Source {self.id!r}: headers_env needs the name of an environment variable for "
+                    f"{name!r} (capital letters, digits and underscores), not the value"
+                )
+
+    def _header_from_env(self, name: str, variable: str) -> str:
+        # A secret often ends with the line break of the file that it was copied from.
+        value = os.environ.get(variable, "").strip()
+        where = f"Source {self.id!r}: environment variable {variable} for header {name!r}"
+        if not value:
+            raise HeaderValueError(f"{where} is not set or empty")
+        if not (value.isascii() and value.isprintable()):
+            raise HeaderValueError(f"{where} holds a line break or another character that is not allowed")
+        return value
+
     def build_request(self, *, backfill: bool = False) -> RequestSpec:
-        """Build the HTTPS GET request for this source (live or backfill)."""
+        """Build the HTTPS GET request for this source (live or backfill).
+
+        Raises :class:`HeaderValueError` when a variable named in ``headers_env`` is missing.
+        """
         if self.request_builder is not None:
             return self.request_builder(backfill)
         target = self.backfill_url if backfill and self.backfill_url else self.url
-        return RequestSpec(url=target, headers=dict(self.headers))
+        headers = dict(self.headers)
+        for name, variable in self.headers_env:
+            headers[name] = self._header_from_env(name, variable)
+        return RequestSpec(url=target, headers=headers)
 
     def stored_url(self, url: str) -> str:
         """Return ``url`` as it is written to the store, without the values of credentials."""
@@ -713,6 +761,11 @@ def load_config(path: Path) -> Config:
         )
         headers_raw = src_raw.get("headers") or {}
         headers_tuple = tuple(sorted((str(k), str(v)) for k, v in headers_raw.items()))
+        headers_env = src_raw.get("headers_env", {})
+        if not isinstance(headers_env, Mapping):
+            raise ValueError(
+                f"Source {src_id!r}: headers_env must be a table of header names and environment variables"
+            )
         stale_h = _check_finite_number(
             src_raw.get("stale_after_hours", 36.0),
             label=f"Source {src_id!r}: stale_after_hours",
@@ -774,6 +827,7 @@ def load_config(path: Path) -> Config:
             next_page=next_page,
             deadline=deadline,
             redact_params=redact_params,
+            headers_env=tuple(sorted(headers_env.items())),
         )
         registry.register(source)
 

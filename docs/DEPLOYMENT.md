@@ -43,9 +43,35 @@ Each `[[sources]]` entry defines one upstream endpoint and one or more logical `
   - `stale_after_hours`: age threshold for flagging a newest live observation with `"stale"` in `issues`.
   - `source_stale_after_hours`: age threshold for `vintagelog check --fail-on-stale`.
   - `deadline_s`: optional limit in seconds on all pages and retries of one source in one run (default `600`). A page that would start after it is not fetched, and the source is reported as failed.
-- Credentials in the URL: some providers accept an API key only as a query parameter. The request is sent with it, but the stored `url` and `endpoint` values and the error messages hold `REDACTED` in its place. This happens by itself for common names (`key`, `token`, `secret`, `password`, `app_id`, `app_key`, `access_key`, `access_token`, `client_secret`, `signature` and similar ones, see `CREDENTIAL_PARAMS` in `vintagelog/redact.py`, and every name that ends in `api_key`; case, `-` and `_` do not matter). Name any other parameter that holds a key, for example `redact_params = ["UserID"]`. A name that is not in `url` or `backfill_url` is refused as a misspelling (with a request builder or paginator it is only a warning). In the Worker's `VINTAGELOG_SOURCES`, list the names that are in the Worker's own `url`: each side redacts only what it knows, and the Worker refuses its whole configuration when a name is not in that `url`. The check that a Worker fetches the configured URL does not see redacted values, so after a change of such a value update the Worker too. A Worker record is refused when a `;` follows the credential in the collector's URL, because the check would not see what comes after it: separate parameters with `&`. Not covered are a key in the URL's path, a key inside a percent-encoded URL that is itself a parameter value (name that outer parameter), a key that the provider repeats in its response body (raw bodies are archived unchanged), and the configuration file itself, so do not commit a real key to a repository that others can read.
+- API key in a header: `headers` holds values that anyone may read. Put a key into an environment variable and name the variable in `headers_env`; see [API keys](#api-keys).
+- Credentials in the URL: use a header if the provider accepts one. Some providers accept an API key only as a query parameter. The request is sent with it, but the stored `url` and `endpoint` values and the error messages hold `REDACTED` in its place. This happens by itself for common names (`key`, `token`, `secret`, `password`, `app_id`, `app_key`, `access_key`, `access_token`, `client_secret`, `signature` and similar ones, see `CREDENTIAL_PARAMS` in `vintagelog/redact.py`, and every name that ends in `api_key`; case, `-` and `_` do not matter). Name any other parameter that holds a key, for example `redact_params = ["UserID"]`. A name that is not in `url` or `backfill_url` is refused as a misspelling (with a request builder or paginator it is only a warning). In the Worker's `VINTAGELOG_SOURCES`, list the names that are in the Worker's own `url`: each side redacts only what it knows, and the Worker refuses its whole configuration when a name is not in that `url`. The check that a Worker fetches the configured URL does not see redacted values, so after a change of such a value update the Worker too. A Worker record is refused when a `;` follows the credential in the collector's URL, because the check would not see what comes after it: separate parameters with `&`. Not covered are a key in the URL's path, a key inside a percent-encoded URL that is itself a parameter value (name that outer parameter), a key that the provider repeats in its response body (raw bodies are archived unchanged), and the configuration file itself, so do not commit a real key to a repository that others can read.
 - Bounded pagination: set `pagination = "treasury"`, `max_pages`, and `backfill_max_pages` for paginated APIs such as U.S. Treasury Fiscal Data. Note that `worker/worker.js` fetches only a single configured URL per source without following pagination links; Worker replays cap pagination at 1 page (recording `coverage_truncated` warnings if more pages remain), so use direct runner collection or `--backfill` for multi-page history. A next-page URL longer than 8,192 characters is refused.
 - Custom parsers: use built-in `"altme_fng"` / `"treasury_avg_rates"`, declarative `"json_records"` with `[sources.parser_options]`, a `"my_module:parse_fn"` import path, or a Python entry point in the `"vintagelog.sources"` group.
+
+### API keys
+
+The configuration file normally lives in Git, so it names the environment variable and not the key:
+
+```toml
+[[sources]]
+id = "example"
+headers = { Accept = "application/json" }
+headers_env = { X-Api-Key = "EXAMPLE_API_KEY" }
+```
+
+In GitHub, add the key as a repository secret (`Settings -> Secrets and variables -> Actions -> Secrets`) and pass it to the step "Collect observations" of the workflow, and to no other step:
+
+```yaml
+- name: Collect observations
+  env:
+    EXAMPLE_API_KEY: ${{ secrets.EXAMPLE_API_KEY }}
+```
+
+- The table takes the name of the variable (capital letters, digits and underscores), never the key itself: the name of a missing variable stands in the stored error. The variable holds the whole header value. For `Authorization`, that is `Bearer <key>` including the first word.
+- It is read when a request is made. `check`, `asof`, `revisions` and `verify` work without it, and so does storing a Worker run. If it is missing or empty, that source fails with an error that names the variable, and the other sources go on.
+- The value is not written to the store or printed. It is sent to the host of `url`, and with `--backfill` to the host of `backfill_url`; no redirect or next-page link takes it to another one. A response body is archived unchanged, so check that the provider does not repeat the key in it.
+- Keep keys out of `url`. Request URLs are stored with the data, and only the parameters described above are redacted.
+- The Worker does not read `headers_env`. Give it the header in its own `VINTAGELOG_SOURCES`, and store that variable as an encrypted secret (`npx wrangler secret put VINTAGELOG_SOURCES`) instead of writing it to `wrangler.toml`.
 
 ## 3. Optional Cloudflare Worker and KV setup
 

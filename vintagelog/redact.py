@@ -132,6 +132,12 @@ def url_secrets(url: str, params: Collection[str] = ()) -> set[str]:
     return {value for value in found if len(value) >= _MIN_SECRET_LENGTH}
 
 
+def header_secrets(values: Iterable[str]) -> set[str]:
+    """Return the credentials in header values: each value, and what follows a word like "Bearer"."""
+    found = {part for value in values for part in (value, value.partition(" ")[2].strip())}
+    return {value for value in found if len(value) >= _MIN_SECRET_LENGTH}
+
+
 def _forms(value: str) -> set[str]:
     """Return ``value`` as it can appear in a message: as it is, in a ``repr`` and in JSON."""
     # repr() escapes "'" only in a text that also holds '"', which can stand outside the value.
