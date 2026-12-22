@@ -47,3 +47,7 @@ Maintainer: [@javadzareei](https://github.com/javadzareei)
   - [#84](https://github.com/javadzareei/vintagelog/pull/84) Add an optional offline Worker deployment smoke test
 - [@Apeksha9389](https://github.com/Apeksha9389)
   - [#18](https://github.com/javadzareei/vintagelog/pull/18) Reject unordered parser output
+- [@mdabydeen](https://github.com/mdabydeen)
+  - [#91](https://github.com/javadzareei/vintagelog/pull/91) Fail collect --allow-partial when the Worker pull failed
+- [@RiyanshJaiswal](https://github.com/RiyanshJaiswal)
+  - [#38](https://github.com/javadzareei/vintagelog/pull/38) Require explicit evidence for assumed backfill timing
