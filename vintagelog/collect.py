@@ -37,12 +37,16 @@ from vintagelog._time import make_run_id, obs_order_key, parse_utc
 from vintagelog._values import same_state, same_value
 from vintagelog.http import TERMINAL_REFUSAL_STATUS, FetchResult, fetch, iso, same_origin, utcnow
 from vintagelog.quality import DEFAULT_STALE_SOURCE_H, write_quality
+from vintagelog.redact import hides_parameters, scrub, url_secrets
 from vintagelog.sources import ParseError, Registry, RequestSpec, Series, Source, validate
 from vintagelog.store import Store, StoreIntegrityError, _locked_write, hydrate_receipt
 
 Fetcher = Callable[..., FetchResult]
 _MAX_STORED_OUTCOMES = 500
 _MAX_INVALID_KEYS = 100
+# The response names the next page. Servers refuse longer URLs, and every credential in it is searched
+# for in every error message.
+_MAX_NEXT_URL_LENGTH = 8192
 DEFAULT_CURSOR_OVERLAP = timedelta(minutes=15)
 DEFAULT_PENDING_HORIZON = timedelta(hours=24)
 
@@ -175,14 +179,46 @@ def collect_source(
 
     ``spec.deadline`` bounds the time spent fetching this source, all pages and retries
     together; a page that would start after it is not fetched and the source is reported
-    as failed.
+    as failed. Credentials in the request URLs are left out of the stored URLs and errors.
     """
+    secrets: set[str] = set()
+    entry = _collect_source(
+        store,
+        spec,
+        run_id=run_id,
+        backfill=backfill,
+        fetcher=fetcher,
+        collector_commit=collector_commit,
+        max_pages=max_pages,
+        clock=clock,
+        secrets=secrets,
+    )
+    for part in (entry, *entry["attempts"]):
+        if isinstance(part["error"], str):
+            part["error"] = scrub(part["error"], secrets, spec.redact_params)
+    return entry
+
+
+def _collect_source(
+    store: Store,
+    spec: Source,
+    *,
+    run_id: str,
+    backfill: bool,
+    fetcher: Fetcher,
+    collector_commit: str | None,
+    max_pages: int | None,
+    clock: Callable[[], float],
+    secrets: set[str],
+) -> dict[str, Any]:
+    """Do the work of :func:`collect_source` and add the credentials found in URLs to ``secrets``."""
     started_at = clock()
     use_backfill = backfill and spec.backfill_url is not None
     default_url = spec.backfill_url if use_backfill and spec.backfill_url else spec.url
+    secrets |= url_secrets(default_url, spec.redact_params)
     entry: dict[str, Any] = {
         "source": spec.id,
-        "url": default_url,
+        "url": spec.stored_url(default_url),
         "backfill": use_backfill,
         "http_status": None,
         "attempts": [],
@@ -203,6 +239,7 @@ def collect_source(
         req = spec.build_request(backfill=backfill)
         if not isinstance(req, RequestSpec) or not isinstance(req.url, str):
             raise ValueError("build_request must return a RequestSpec with an HTTPS URL")
+        secrets |= url_secrets(req.url, spec.redact_params)
         u_req = urllib.parse.urlsplit(req.url)
         if (
             u_req.scheme.lower() != "https"
@@ -216,7 +253,7 @@ def collect_source(
         entry["error"] = f"plugin: {type(exc).__name__}: {exc}"
         return entry
 
-    entry["url"] = req.url
+    entry["url"] = spec.stored_url(req.url)
     configured_cap = (spec.backfill_max_pages or spec.max_pages) if use_backfill else spec.max_pages
     page_cap = min(configured_cap, max_pages) if max_pages is not None else configured_cap
     cur_url = req.url
@@ -241,6 +278,8 @@ def collect_source(
         # Configured headers (which may hold credentials) go only to the configured origin;
         # a next-page URL on another origin is fetched without them.
         page_headers = req.headers if same_origin(cur_url, req.url) else {}
+        stored_url = spec.stored_url(cur_url)
+        secrets |= url_secrets(cur_url, spec.redact_params)
         page_req = RequestSpec(url=cur_url, headers=page_headers)
         deadline_s: float | None = None
         if spec.deadline is not None:
@@ -258,7 +297,7 @@ def collect_source(
         except ValueError as exc:
             res = FetchResult(url=cur_url, error=f"request: {exc}")
 
-        entry["attempts"].extend(a.__dict__ for a in res.attempts)
+        entry["attempts"].extend(dict(a.__dict__) for a in res.attempts)
         if page_num == 1:
             entry["http_status"] = res.status
             entry["error"] = res.error
@@ -291,7 +330,7 @@ def collect_source(
         raw_pages.append(
             {
                 "page": page_num,
-                "url": cur_url,
+                "url": stored_url,
                 "http_status": res.status,
                 "bytes": len(res.body),
                 "received_at": iso(page_received),
@@ -309,7 +348,7 @@ def collect_source(
                 raw_parsed = list(raw_parsed)
             for obs in raw_parsed:
                 _validate_parsed_record(obs, series_by_id)
-                page_items.append((obs, cur_url, page_received, res.server_date, raw_ref))
+                page_items.append((obs, stored_url, page_received, res.server_date, raw_ref))
             if spec.next_page is not None:
                 next_url, page_meta = spec.next_page(res.body, cur_url)
                 if page_meta:
@@ -333,6 +372,10 @@ def collect_source(
         if next_url in visited_urls:
             _finalize_raw_entry_meta()
             entry["error"] = "parse: pagination loop detected"
+            return entry
+        if len(next_url) > _MAX_NEXT_URL_LENGTH:
+            _finalize_raw_entry_meta()
+            entry["error"] = f"parse: next-page URL longer than {_MAX_NEXT_URL_LENGTH} characters"
             return entry
         visited_urls.add(next_url)
         cur_url = next_url
@@ -847,9 +890,16 @@ def readme(registry: Registry, *, dataset: str = DATASET) -> str:
     return "\n".join(lines)
 
 
-def _replayed(res: FetchResult, *, worker_url: Any = None, check_url: bool = False) -> Fetcher:
+def _replayed(res: FetchResult, *, spec: Source, worker_url: Any) -> Fetcher:
     def _fetch(expected_url: str, **_kwargs: Any) -> FetchResult:
-        if check_url and worker_url != expected_url and res.error is None:
+        # The Worker leaves credentials out of the URL it reports; an older one does not.
+        reported = spec.stored_url(worker_url) if isinstance(worker_url, str) else None
+        problem = None
+        if reported != spec.stored_url(expected_url):
+            problem = "worker: URL differs from configured source"
+        elif any(hides_parameters(url, spec.redact_params) for url in (expected_url, worker_url)):
+            problem = "worker: cannot check a URL with ';' after a credential; separate parameters with '&'"
+        if problem and res.error is None:
             return FetchResult(
                 url=res.url,
                 status=res.status,
@@ -858,7 +908,7 @@ def _replayed(res: FetchResult, *, worker_url: Any = None, check_url: bool = Fal
                 server_date=res.server_date,
                 content_type=res.content_type,
                 attempts=list(res.attempts),
-                error="worker: URL differs from configured source",
+                error=problem,
             )
         return res
 
@@ -942,7 +992,7 @@ def ingest_worker_run(
                 spec,
                 run_id=run_id,
                 backfill=False,
-                fetcher=_replayed(res, worker_url=src.get("url"), check_url=True),
+                fetcher=_replayed(res, spec=spec, worker_url=src.get("url")),
                 collector_commit=collector_commit,
                 max_pages=1,
             )
@@ -1014,7 +1064,7 @@ def _record_unsupported_worker_run(
         entries.append(
             {
                 "source": spec.id,
-                "url": spec.url,
+                "url": spec.stored_url(spec.url),
                 "backfill": False,
                 "http_status": None,
                 "attempts": [],
