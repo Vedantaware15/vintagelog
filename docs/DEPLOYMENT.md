@@ -16,7 +16,7 @@ If your data repository does not vendor the `vintagelog` Python package itself, 
 
 ```yaml
 - name: Install vintagelog (standard library only, no dependencies)
-  run: python -m pip install --no-deps "vintagelog==0.3.0"
+  run: python -m pip install --no-deps "vintagelog==0.4.0"
 ```
 
 And update the `--config` path in the collection step to match where you placed `vintagelog.toml` (for example `--config vintagelog.toml`).
@@ -43,7 +43,8 @@ Each `[[sources]]` entry defines one upstream endpoint and one or more logical `
   - `stale_after_hours`: age threshold for flagging a newest live observation with `"stale"` in `issues`.
   - `source_stale_after_hours`: age threshold for `vintagelog check --fail-on-stale`.
   - `deadline_s`: optional limit in seconds on all pages and retries of one source in one run (default `600`). A page that would start after it is not fetched, and the source is reported as failed.
-- Bounded pagination: set `pagination = "treasury"`, `max_pages`, and `backfill_max_pages` for paginated APIs such as U.S. Treasury Fiscal Data. Note that `worker/worker.js` fetches only a single configured URL per source without following pagination links; Worker replays cap pagination at 1 page (recording `coverage_truncated` warnings if more pages remain), so use direct runner collection or `--backfill` for multi-page history.
+- Credentials in the URL: some providers accept an API key only as a query parameter. The request is sent with it, but the stored `url` and `endpoint` values and the error messages hold `REDACTED` in its place. This happens by itself for common names (`key`, `token`, `secret`, `password`, `app_id`, `app_key`, `access_key`, `access_token`, `client_secret`, `signature` and similar ones, see `CREDENTIAL_PARAMS` in `vintagelog/redact.py`, and every name that ends in `api_key`; case, `-` and `_` do not matter). Name any other parameter that holds a key, for example `redact_params = ["UserID"]`. A name that is not in `url` or `backfill_url` is refused as a misspelling (with a request builder or paginator it is only a warning). In the Worker's `VINTAGELOG_SOURCES`, list the names that are in the Worker's own `url`: each side redacts only what it knows, and the Worker refuses its whole configuration when a name is not in that `url`. The check that a Worker fetches the configured URL does not see redacted values, so after a change of such a value update the Worker too. A Worker record is refused when a `;` follows the credential in the collector's URL, because the check would not see what comes after it: separate parameters with `&`. Not covered are a key in the URL's path, a key inside a percent-encoded URL that is itself a parameter value (name that outer parameter), a key that the provider repeats in its response body (raw bodies are archived unchanged), and the configuration file itself, so do not commit a real key to a repository that others can read.
+- Bounded pagination: set `pagination = "treasury"`, `max_pages`, and `backfill_max_pages` for paginated APIs such as U.S. Treasury Fiscal Data. Note that `worker/worker.js` fetches only a single configured URL per source without following pagination links; Worker replays cap pagination at 1 page (recording `coverage_truncated` warnings if more pages remain), so use direct runner collection or `--backfill` for multi-page history. A next-page URL longer than 8,192 characters is refused.
 - Custom parsers: use built-in `"altme_fng"` / `"treasury_avg_rates"`, declarative `"json_records"` with `[sources.parser_options]`, a `"my_module:parse_fn"` import path, or a Python entry point in the `"vintagelog.sources"` group.
 
 ## 3. Optional Cloudflare Worker and KV setup
@@ -76,7 +77,7 @@ All Worker configuration is read from environment variables:
 | Variable | Required | Description |
 |---|---|---|
 | `VINTAGELOG_KV` | Yes | Cloudflare KV namespace binding. |
-| `VINTAGELOG_SOURCES` | Yes | JSON array of `[id, url]` or `{id, url, headers?}` objects (unique safe source IDs `[A-Za-z0-9_.-]+`, `https://` only, no credentials). Each entry fetches one URL without pagination. |
+| `VINTAGELOG_SOURCES` | Yes | JSON array of `[id, url]` or `{id, url, headers?, redact_params?}` objects (unique safe source IDs `[A-Za-z0-9_.-]+`, `https://` only, no credentials). Each entry fetches one URL without pagination. |
 | `VINTAGELOG_ALLOWED_ORIGINS` | Yes | JSON array or comma-separated exact `https://` origin allowlist for source fetches (e.g. `https://api.fiscaldata.treasury.gov` for the default workflow). Redirects and private/loopback hosts are refused. |
 | `OIDC_REPOSITORY` | Yes | Exact GitHub repository slug (`owner/repo`). |
 | `OIDC_REPOSITORY_OWNER_ID` | Yes | Numeric GitHub owner id (`gh api users/<owner> --jq .id` or `gh api orgs/<org> --jq .id`). |

@@ -1,0 +1,36 @@
+{
+  "about": "Shared cases for source URLs and the form that is stored, and for error messages that quote a URL. tests/test_url_redaction.py runs them against vintagelog.redact and worker/worker.test.mjs against the Worker.",
+  "redact_params": ["User_Code", " pin ", "user'id", "back\\slash", "two words"],
+  "cases": [
+    {"url": "https://api.example.test/v1/index?series=GDP&page=2", "stored": "https://api.example.test/v1/index?series=GDP&page=2"},
+    {"url": "https://api.example.test/v1/index", "stored": "https://api.example.test/v1/index"},
+    {"url": "https://api.example.test/v1;token=abcd1234", "stored": "https://api.example.test/v1;token=REDACTED"},
+    {"url": "https://api.example.test/v1?api_key=abcd1234&series=GDP", "stored": "https://api.example.test/v1?api_key=REDACTED&series=GDP"},
+    {"url": "https://api.example.test/v1?series=GDP&APIKEY=abcd1234", "stored": "https://api.example.test/v1?series=GDP&APIKEY=REDACTED"},
+    {"url": "https://api.example.test/v1?access-token=abcd%201234", "stored": "https://api.example.test/v1?access-token=REDACTED"},
+    {"url": "https://api.example.test/v1?api%5Fkey=abcd1234", "stored": "https://api.example.test/v1?api%5Fkey=REDACTED"},
+    {"url": "https://api.example.test/v1?registrationkey=ab=cd?ef", "stored": "https://api.example.test/v1?registrationkey=REDACTED"},
+    {"url": "https://api.example.test/v1?app_id=abcd1234&key=wxyz", "stored": "https://api.example.test/v1?app_id=REDACTED&key=REDACTED"},
+    {"url": "https://api.example.test/v1?api_key=&token&x=%zz&a=1&a=2", "stored": "https://api.example.test/v1?api_key=&token&x=%zz&a=1&a=2"},
+    {"url": "https://api.example.test/v1?page_token=abcd1234&monkey=abcd&keys=abcd", "stored": "https://api.example.test/v1?page_token=abcd1234&monkey=abcd&keys=abcd"},
+    {"url": "https://api.example.test/v1?access_key=abcd1234&x_cg_pro_api_key=wxyz", "stored": "https://api.example.test/v1?access_key=REDACTED&x_cg_pro_api_key=REDACTED"},
+    {"url": "https://api.example.test/v1?get=NAME&for=us:*&key=abcd1234", "stored": "https://api.example.test/v1?get=NAME&for=us:*&key=REDACTED"},
+    {"url": "https://api.example.test/v1?api_secret=abcd&secret_key=abcd&private-key=abcd&auth_key=abcd&bearer_token=abcd&refresh_token=abcd&id_token=abcd&oauth_token=abcd&private_token=abcd&sig=abcd&signature=abcd&jwt=abcd&pwd=abcd&passwd=abcd&session_id=abcd&user_key=abcd&auth=basic", "stored": "https://api.example.test/v1?api_secret=REDACTED&secret_key=REDACTED&private-key=REDACTED&auth_key=REDACTED&bearer_token=REDACTED&refresh_token=REDACTED&id_token=REDACTED&oauth_token=REDACTED&private_token=REDACTED&sig=REDACTED&signature=REDACTED&jwt=REDACTED&pwd=REDACTED&passwd=REDACTED&session_id=REDACTED&user_key=REDACTED&auth=basic"},
+    {"url": "https://api.example.test/v1?s=1&user'id=abcd1234&back\\slash=abcd&two words=abcd;x=1", "stored": "https://api.example.test/v1?s=1&user'id=REDACTED&back\\slash=REDACTED&two words=REDACTED"},
+    {"url": "https://api.example.test/v1?usercode=abcd1234&PIN=1234&pins=2", "stored": "https://api.example.test/v1?usercode=REDACTED&PIN=REDACTED&pins=2"},
+    {"url": "https://api.example.test/v1?user-code=ab cd'ef", "stored": "https://api.example.test/v1?user-code=REDACTED"},
+    {"url": "https://api.example.test/v1?series=GDP;token=abcd1234&page=2", "stored": "https://api.example.test/v1?series=GDP;token=REDACTED&page=2"},
+    {"url": "https://api.example.test/v1?series=GDP;token=ab cd'ef&page=2", "stored": "https://api.example.test/v1?series=GDP;token=REDACTED&page=2"},
+    {"url": "https://api.example.test/v1?token=ab;cd=ef&page=2", "stored": "https://api.example.test/v1?token=REDACTED&page=2"},
+    {"url": "https://api.example.test/v1?next=https://api.example.test/v1?token=abcd1234&page=2", "stored": "https://api.example.test/v1?next=https://api.example.test/v1?token=REDACTED&page=2"}
+  ],
+  "texts": [
+    {"text": "RuntimeError: no page after https://api.example.test/v1?api_key=abcd1234&page=2", "stored": "RuntimeError: no page after https://api.example.test/v1?api_key=REDACTED&page=2"},
+    {"text": "cannot fetch 'https://api.example.test/v1?page=2&token=ab%27cd', giving up", "stored": "cannot fetch 'https://api.example.test/v1?page=2&token=REDACTED', giving up"},
+    {"text": "<a href=\"https://api.example.test/v1?a=1&amp;user_code=abcd1234\">next</a>", "stored": "<a href=\"https://api.example.test/v1?a=1&amp;user_code=REDACTED\">next</a>"},
+    {"text": "https://api.example.test/v1?x=1&token=ab and https://api.example.test/v1?x=1&key=cd", "stored": "https://api.example.test/v1?x=1&token=REDACTED and https://api.example.test/v1?x=1&key=REDACTED"},
+    {"text": "bad URL 'https://api.example.test/v1?token=ab\\ncd\\\\ef&page=2'", "stored": "bad URL 'https://api.example.test/v1?token=REDACTED&page=2'"},
+    {"text": "{\\\"url\\\":\\\"https://api.example.test/v1?token=abcd\\\",\\\"status\\\":403}", "stored": "{\\\"url\\\":\\\"https://api.example.test/v1?token=REDACTED\\\",\\\"status\\\":403}"},
+    {"text": "HTTP 403 (a=b; token = c)", "stored": "HTTP 403 (a=b; token = c)"}
+  ]
+}

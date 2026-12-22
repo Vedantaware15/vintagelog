@@ -4,6 +4,17 @@ All notable changes to `vintagelog` will be documented in this file.
 
 ## Unreleased
 
+## 0.4.0 — 2026-12-22
+
+API keys in common query parameters of a source URL are no longer stored; the [deployment guide](docs/DEPLOYMENT.md) lists what is not covered. Upgrade the Python package before you deploy the new Worker: a collector of 0.3.0 or earlier does not accept a redacted URL, and the captures that the new Worker makes until then are not stored, also not after the upgrade.
+
+- Security: the value of a credential parameter in a source URL, such as `api_key`, `token` or `key`, is stored as `REDACTED` in observations, run records, Worker captures and error messages. The request itself is unchanged. Name further parameters in `redact_params`. A parameter called `key` or `app_id` is redacted even if it is not a credential.
+- Data that is already stored is not changed. If a key was written to a data branch or a KV namespace before, replace the key at the provider.
+- A Worker record is refused when a `;` follows the credential in the source URL, because the check that both sides use the same URL cannot see what comes after it. Separate parameters with `&`.
+- A next-page URL longer than 8,192 characters is refused.
+- `vintagelog collect --allow-partial` exits 1 when the Worker pull failed and was not fully recovered by direct fetches.
+- A backfilled row collected from now on, whose publication time lies before its event, is no longer available before the event in assumed as-of queries. Rows already stored keep their time.
+
 ## 0.3.0 — 2026-12-22
 
 Stores written before 0.2.0 are readable again, and one slow source no longer holds up a collection run. A source that needs more than 10 minutes for all its pages must set `deadline_s`.

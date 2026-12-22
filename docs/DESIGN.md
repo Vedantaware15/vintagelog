@@ -40,7 +40,7 @@ Every line in `obs/<source>/<YYYY-MM>.jsonl` is a canonical JSON object (sorted 
 | `dataset` | `str` | Dataset identifier from configuration. |
 | `source` | `str` | Source id from configuration. |
 | `provider` | `str` | Human-readable provider name. |
-| `endpoint` | `str` | Exact HTTPS URL fetched for this observation. |
+| `endpoint` | `str` | HTTPS URL fetched for this observation, with the values of credential query parameters replaced by `REDACTED`. |
 | `series` | `str` | Logical series identifier (e.g. `altme.fng`, `ust.avg_rate.bills`). |
 | `asset` | `str` | Asset, entity, or domain tag associated with the series. |
 | `event_time` | `str` | UTC ISO-8601 instant that the value refers to (preserves subseconds whenever non-zero). |
