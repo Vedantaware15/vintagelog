@@ -88,7 +88,7 @@ When a source returns a batch of observations at `received_at`:
 5. For `backfill = true` rows, explicit `published_time` (when present) acts as a lower bound on assumed availability:
    `assumed_available_time = min(max(event_time + source.assumed_lag, published_time), received_at)`.
    When the source sets no `assumed_lag`, `event_time` is no evidence of when a value was public, so
-   `assumed_available_time = min(published_time, received_at)`, or `received_at` when there is no `published_time`.
+   `assumed_available_time = min(max(event_time, published_time), received_at)`, or `received_at` when there is no `published_time`.
    Contradictory provider clocks (`published_time < event_time` or `published_time > received_at`) are flagged with `"published_before_event"` and `"published_after_received"` in `issues`.
 6. `available_time` is **always** `first_observed_time` (never backdated).
 
