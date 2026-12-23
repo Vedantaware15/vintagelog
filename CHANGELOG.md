@@ -6,7 +6,7 @@ All notable changes to `vintagelog` will be documented in this file.
 
 ## 0.5.0 — 2026-12-23
 
-An API key for a request header no longer has to stand in the configuration file. A configuration that names the same series twice in one source now stops with an error; remove the second entry before you upgrade. The Worker is the same as in 0.4.0 apart from its version number, so it does not have to be deployed again.
+An API key for a request header no longer has to stand in the configuration file. Before you use `headers_env`, raise the version that your collect workflow installs to 0.5.0: older versions ignore the setting without a message and send the request without the header. A configuration that names the same series twice in one source now stops with an error; remove the second entry before you upgrade. The Worker is the same as in 0.4.0 apart from its version number, so it does not have to be deployed again; it does not read `headers_env`.
 
 - A source can take header values from environment variables with `headers_env`, so an API key does not have to be in the configuration file. The value is not stored or printed, and it goes only to the hosts of `url` and `backfill_url`. The [deployment guide](docs/DEPLOYMENT.md#api-keys) says what is not covered.
 - Source definitions reject duplicate series IDs within one source, naming the source and the repeated ID, before collection can create false revisions. This applies to TOML and Python source definitions. Thanks to @arin30.
