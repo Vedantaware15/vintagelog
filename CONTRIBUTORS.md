@@ -51,3 +51,5 @@ Maintainer: [@javadzareei](https://github.com/javadzareei)
   - [#91](https://github.com/javadzareei/vintagelog/pull/91) Fail collect --allow-partial when the Worker pull failed
 - [@RiyanshJaiswal](https://github.com/RiyanshJaiswal)
   - [#38](https://github.com/javadzareei/vintagelog/pull/38) Require explicit evidence for assumed backfill timing
+- [@arin30](https://github.com/arin30)
+  - [#58](https://github.com/javadzareei/vintagelog/pull/58) fix: reject duplicate series IDs within a source

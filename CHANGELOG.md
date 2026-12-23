@@ -4,6 +4,13 @@ All notable changes to `vintagelog` will be documented in this file.
 
 ## Unreleased
 
+## 0.5.0 — 2026-12-23
+
+An API key for a request header no longer has to stand in the configuration file. A configuration that names the same series twice in one source now stops with an error; remove the second entry before you upgrade. The Worker is the same as in 0.4.0 apart from its version number, so it does not have to be deployed again.
+
+- A source can take header values from environment variables with `headers_env`, so an API key does not have to be in the configuration file. The value is not stored or printed, and it goes only to the hosts of `url` and `backfill_url`. The [deployment guide](docs/DEPLOYMENT.md#api-keys) says what is not covered.
+- Source definitions reject duplicate series IDs within one source, naming the source and the repeated ID, before collection can create false revisions. This applies to TOML and Python source definitions. Thanks to @arin30.
+
 ## 0.4.0 — 2026-12-22
 
 API keys in common query parameters of a source URL are no longer stored; the [deployment guide](docs/DEPLOYMENT.md) lists what is not covered. Upgrade the Python package before you deploy the new Worker: a collector of 0.3.0 or earlier does not accept a redacted URL, and the captures that the new Worker makes until then are not stored, also not after the upgrade.
