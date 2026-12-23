@@ -16,7 +16,7 @@ If your data repository does not vendor the `vintagelog` Python package itself, 
 
 ```yaml
 - name: Install vintagelog (standard library only, no dependencies)
-  run: python -m pip install --no-deps "vintagelog==0.4.0"
+  run: python -m pip install --no-deps "vintagelog==0.5.0"
 ```
 
 And update the `--config` path in the collection step to match where you placed `vintagelog.toml` (for example `--config vintagelog.toml`).
