@@ -117,6 +117,36 @@ All Worker configuration is read from environment variables:
 | `KEEP_S` | Optional | KV entry retention TTL in seconds; must be an integer `>= 60` (default: `7776000` = 90 days). Pull more often than this, or runs expire before the collector reads them. |
 | `USER_AGENT` | Optional | Custom HTTP `User-Agent` header for upstream fetches. |
 
+### Sizing retention and pull frequency
+
+The landing client accepts at most 100 `GET /runs` responses per pull. Two limits
+share this response budget:
+
+- **Retained keys:** KV listing starts at the beginning of the retained `run/` keys,
+  even for an incremental pull. At up to 1,000 keys per response, 100,000 retained
+  keys is an upper bound, not a guaranteed capacity. Keep runs per day × retention
+  days well below it.
+- **Unread runs:** at most 32 unread keys are read per response, so even a cold pull
+  or backlog can read at most 3,200 unread runs in 100 responses. Scanning older keys,
+  replaying a partially read KV page, the response byte budget, and the collector's
+  overlap window can consume the budget sooner. Leave headroom for all of these.
+
+With the example six-hour cron (4 runs/day) and the default 90-day retention,
+about 360 keys are retained, even if none has been read yet. With a one-minute
+cron (1,440 runs/day), the same retention keeps about 129,600 keys, passing
+100,000 after about 69 days; even before that, a backlog reaches 3,200 runs in
+2 days, 5 hours and 20 minutes. For a one-minute cron, 30-day retention
+(`KEEP_S=2592000`) would keep about 43,200 keys, and hourly pulls would normally
+add about 60 unread runs per pull (plus overlap). These estimates assume one
+stored run per trigger; actual limits depend on listing and response sizes.
+
+If the last allowed response still reports more data, the pull raises
+`worker: exceeded maximum pull pages` without returning the collected runs.
+Pull more often or slow the Worker cron to reduce future backlogs; choose a
+smaller `KEEP_S` to bound retained keys. Shorter retention can expire unread
+runs, so choose it with the required recovery window in mind. Retention changes
+do not retroactively shorten existing KV entries' TTLs.
+
 ### Connecting GitHub Actions to the Worker
 
 1. Set the repository variable `VINTAGELOG_WORKER_URL` in GitHub (`Settings -> Secrets and variables -> Actions -> Variables`) to your Worker's `https://...workers.dev` origin.
