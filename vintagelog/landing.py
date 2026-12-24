@@ -329,7 +329,10 @@ def pull(
         states.add(state)
         cursor, continuation = state
     else:
-        raise LandingError(f"worker: exceeded maximum pull pages ({MAX_PAGES})")
+        raise LandingError(
+            f"worker: exceeded maximum pull pages ({MAX_PAGES}); "
+            "pull more often, use a slower Worker cron, or reduce KEEP_S (retention)"
+        )
 
     runs.sort(key=lambda r: r["run_id"])
     return runs, version
