@@ -10,6 +10,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from tests.fixtures import Clock, FakeFetcher, fng_body, make_test_registry, snapshot_metrics_body
 from vintagelog import collect, landing
@@ -310,6 +311,46 @@ class WorkerPathTest(unittest.TestCase):
         )
         self.assertEqual([r["run_id"] for r in got], [r["run_id"] for r in runs])
         self.assertEqual(version, "vintagelog-worker-0.1.0")
+
+    def test_pull_page_limit_and_terminal_page(self) -> None:
+        """The last allowed response succeeds only if it is terminal."""
+        runs = [
+            {"run_id": (T0 + timedelta(minutes=i)).strftime("%Y%m%dT%H%M%SZ")}
+            for i in range(landing.MAX_PAGES + 1)
+        ]
+        complete = FakeWorker(runs[:-1], page=1)
+        got, _ = landing.pull(WORKER, "h.p.s", None, get=complete, allowed_origins=[WORKER])
+        self.assertEqual(got, runs[:-1])
+        self.assertEqual(len(complete.urls), landing.MAX_PAGES)
+
+        incomplete = FakeWorker(runs, page=1)
+        with self.assertRaisesRegex(
+            landing.LandingError,
+            rf"exceeded maximum pull pages \({landing.MAX_PAGES}\).*pull more often.*cron.*KEEP_S",
+        ):
+            landing.pull(WORKER, "h.p.s", None, get=incomplete, allowed_origins=[WORKER])
+        self.assertEqual(len(incomplete.urls), landing.MAX_PAGES)
+
+    def test_pull_page_limit_does_not_advance_stored_cursor(self) -> None:
+        """A failed pull does not ingest its successful prefix or advance the next pull."""
+        runs = [
+            worker_run(
+                self.registry, T0 + timedelta(minutes=i), answers((200, self.fng), (200, self.metrics))
+            )
+            for i in range(3)
+        ]
+        worker = FakeWorker(runs, page=1)
+        with patch.object(landing, "MAX_PAGES", 2):
+            for _ in range(2):
+                out = self.process(worker, self.direct_answers())
+                self.assertEqual(out["worker_runs"], [])
+                state = Store(self.root).status()["worker"]
+                self.assertFalse(state["last_pull_ok"])
+                self.assertEqual(state["runs_stored_last_pull"], 0)
+                self.assertIsNone(state["last_run_id"])
+                self.assertIsNone(state["cursor_after"])
+        self.assertEqual(len(worker.urls), 4)
+        self.assertEqual(worker.urls[:2], worker.urls[2:])
 
     def test_a_changed_body_or_url_is_an_error_not_data(self) -> None:
         rec = worker_run(self.registry, T0, answers((200, self.fng), (200, self.metrics)))
