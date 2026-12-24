@@ -44,6 +44,13 @@ def test_invalid_options(options: dict[str, Any], message: str) -> None:
         make_json_records_parser(SERIES, options)
 
 
+@pytest.mark.parametrize("options", ["data", [], ["event_time_field"], 1])
+def test_non_table_options_rejected(options: Any) -> None:
+    """Reject parser options that are not a TOML table instead of crashing."""
+    with pytest.raises(ValueError, match="parser_options must be a table"):
+        make_json_records_parser(SERIES, options)
+
+
 @pytest.mark.parametrize(
     ("time_format", "raw", "expected"),
     [

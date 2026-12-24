@@ -868,6 +868,10 @@ unit = "u"
                 'event_time_field = "t"',
                 'event_time_field = "t"\nextra_fields = "foo"',
             ),
+            "string_parser_options": base_source.replace(
+                '[sources.parser_options]\nevent_time_field = "t"',
+                'parser_options = "data"',
+            ),
         }
         for name, toml_text in bad_configs.items():
             p = Path(self.tmp.name) / f"{name}.toml"

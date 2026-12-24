@@ -521,7 +521,7 @@ def parse_treasury_avg_rates(body: bytes, received_at: datetime) -> list[dict[st
     return out
 
 
-def make_json_records_parser(series_list: tuple[Series, ...], options: Mapping[str, Any]) -> Parser:
+def make_json_records_parser(series_list: tuple[Series, ...], options: Mapping[str, Any] | None) -> Parser:
     """Build a declarative JSON parser from TOML ``parser_options`` and declared ``series``.
 
     Options:
@@ -533,6 +533,10 @@ def make_json_records_parser(series_list: tuple[Series, ...], options: Mapping[s
       - ``reference_period_field``: optional dotted path to a reference period string (e.g. ``"2026-Q3"``).
       - ``extra_fields``: optional list of field names copied into ``extra``.
     """
+    if options is None:
+        options = {}
+    elif not isinstance(options, Mapping):
+        raise ValueError("parser_options must be a table")
     data_path = str(options.get("data_path", "data"))
     event_field = options.get("event_time_field")
     if not isinstance(event_field, str) or not event_field:
@@ -671,7 +675,7 @@ def resolve_parser(
 ) -> Parser:
     """Resolve a parser name (built-in or ``module:callable``) into a ``Parser`` function."""
     if parser_ref == "json_records":
-        return make_json_records_parser(series_list, parser_options or {})
+        return make_json_records_parser(series_list, parser_options)
     if parser_ref in BUILTIN_PARSERS:
         return BUILTIN_PARSERS[parser_ref]
     if ":" not in parser_ref:
