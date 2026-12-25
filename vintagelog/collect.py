@@ -1302,10 +1302,10 @@ def pull_worker(
                     recorded_unsupported.append(dict(item))
                     known_unsup_ids.add(rid)
         if capped:
-            # Only remember progress that reached the store. Empty or duplicate-only capped
-            # pulls still report an error and cannot advance the resume cursor.
-            if done:
-                resume_after = max(rid for rid, _, _ in batch_items if rid in seen)
+            # Every batch item is now stored, including already-known runs.
+            # Advance past that durable prefix even if this pull wrote nothing.
+            if batch_items:
+                resume_after = batch_items[-1][0]
         else:
             resume_after = None
         if unsupported_batch:
